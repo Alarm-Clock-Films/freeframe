@@ -1,12 +1,27 @@
 # Syncing the fork with upstream
 
-Use this when GitHub says the fork is "N commits behind Techiebutler/freeframe:main",
+Use this when upstream publishes a new release (upstream's `stable` branch moves),
 or when asked to sync, update or merge from upstream or to pick up a new upstream release.
+
+**The fork follows upstream's `stable` branch, not upstream `main`.** Vercel deploys
+the fork's `main` to production, so the fork's `main` must always be the latest
+validated upstream release plus the fork's own changes, never upstream's unreleased
+work. `upstream/stable` points at the last validated release tag (`vX.Y.Z`); merge
+that, and never merge `upstream/main`.
+
+Upstream cuts patch releases (for example v1.22.1 and v1.22.2) from a release line
+that is not part of upstream `main`. So GitHub's banner "N commits behind
+Techiebutler/freeframe:main" is expected and is **not** a reason to sync; it will
+never reach 0 while the fork follows `stable`. Check `upstream/stable` instead.
 
 The fork carries its own changes (Vercel deployment, BotID, security headers,
 sign-in code limits, branding first-paint, accent text colours, Delete forever
 in the trash, and more). Upstream keeps shipping releases. The goal is always:
-**keep all fork changes, add all upstream changes, land it through a PR.**
+**keep all fork changes, add the newest upstream stable release, land it through a PR.**
+
+Switched to following `stable` only: 2026-11-28. At that point the fork's `main`
+was upstream v1.22.2 (= `upstream/stable`) plus the fork's own commits, with none of
+upstream main's unreleased commits.
 
 Last done: 2026-11-27, bringing in only the v1.22.2 release tag (the v1.22.1 and
 v1.22.2 security fixes), not upstream main (branch `claude/pensive-meitner-9gbole`).
@@ -17,12 +32,15 @@ Before that: 2026-10-31, v1.22.0 (branch `claude/nice-tesla-vebkla`);
 
 ```bash
 git remote add upstream https://github.com/Techiebutler/freeframe 2>/dev/null
-git fetch origin main && git fetch upstream main --tags
-git rev-list --left-right --count origin/main...upstream/main   # ahead / behind
-git log --oneline --no-merges upstream/main..origin/main          # fork only
-git log --oneline --no-merges origin/main..upstream/main          # upstream only
-git tag --contains upstream/main                                  # which release
+git fetch origin main && git fetch upstream stable --tags
+git describe --tags --exact-match upstream/stable                   # the release, e.g. v1.23.0
+git rev-list --left-right --count origin/main...upstream/stable     # ahead / behind
+git log --oneline --no-merges upstream/stable..origin/main          # fork only
+git log --oneline --no-merges origin/main..upstream/stable          # upstream only
 ```
+
+If "behind" is `0`, the fork already has the current stable release; stop here.
+If `git describe` prints no tag, `stable` is mid-move; wait and fetch again.
 
 ## 2. Merge, never rebase
 
@@ -30,12 +48,14 @@ Work on the session's designated branch, starting from `origin/main`:
 
 ```bash
 git checkout -B <branch> origin/main
-git merge --no-ff --no-commit upstream/main
+git merge --no-ff --no-commit upstream/stable
 git diff --name-only --diff-filter=U        # the conflicts
 ```
 
 A merge keeps the fork's history as it is and resolves conflicts once. Do not
-rebase the fork's commits onto upstream or force-push `main`.
+rebase the fork's commits onto upstream or force-push `main`. Do not merge
+`upstream/main` (or cherry-pick from it): unreleased upstream commits must not
+reach the fork's `main`, which is production.
 
 ## 3. Resolve conflicts: keep both sides
 
@@ -44,7 +64,7 @@ Known hotspots and how they were settled:
 
 | File | Rule |
 |---|---|
-| `CHANGELOG.md` | Take upstream's file, then put back the fork's own entries under `[Unreleased]`. Find them with `git diff -U0 $(git merge-base origin/main upstream/main) origin/main -- CHANGELOG.md`, which also shows which Added / Fixed / Security section each hunk sits in. |
+| `CHANGELOG.md` | Take upstream's file, then put back the fork's own entries under `[Unreleased]`. Find them with `git diff -U0 $(git merge-base origin/main upstream/stable) origin/main -- CHANGELOG.md`, which also shows which Added / Fixed / Security section each hunk sits in. |
 | `apps/api/config.py` | Keep both sides' settings and constants. |
 | `apps/api/main.py` | Keep upstream's middleware order. Add `SecurityHeadersMiddleware` last so it wraps every response, and don't register the rate-limit or setup-guard middleware twice. |
 | `apps/api/routers/auth.py` | Keep the fork's per-address sign-in code limit (`reserve_magic_code_send` / `clear_magic_code_sends`, counted against `user.email`) next to upstream's logic. |
@@ -56,7 +76,7 @@ Known hotspots and how they were settled:
 | A file upstream deleted that the fork edited | Accept the delete and carry the fork's edit to wherever upstream moved that code. |
 
 For a file the fork changed only in small ways (colour classes, say), the
-cleanest fix is often `git show upstream/main:<file> > <file>` followed by
+cleanest fix is often `git show upstream/stable:<file> > <file>` followed by
 reapplying the fork's diff from `git diff <merge-base> origin/main -- <file>`.
 
 When both sides changed the same logic and keeping both is impossible, ask the
@@ -66,7 +86,7 @@ user before picking one.
 
 - **New upstream UI against fork rules.** Sweep files upstream added or changed for
   white or inverse text on the accent colour:
-  `git diff --name-only <merge-base> upstream/main -- apps/web` and look for
+  `git diff --name-only <merge-base> upstream/stable -- apps/web` and look for
   `bg-accent` near `text-white` / `text-text-inverse`. The fork's tests
   (`focus-outline-flash.test.tsx`, `accent-foreground.test.ts`) also catch
   new code that breaks its rules.
@@ -106,12 +126,11 @@ All must pass before pushing.
 
 ## 6. Commit, push, PR
 
-- Commit the merge as `chore: merge upstream Techiebutler/freeframe main (vX.Y.Z) into the fork`,
+- Commit the merge as `chore: merge upstream Techiebutler/freeframe stable (vX.Y.Z) into the fork`,
   listing each conflict and how it was resolved.
 - Open a PR into the fork's `main`. Its body follows `.github/PULL_REQUEST_TEMPLATE.md`.
 - Merge with **"Create a merge commit"**, never Squash or Rebase. Only a merge
-  commit records upstream's commits as included, which is what clears GitHub's
-  "behind" count.
+  commit records upstream's release commits as included in the fork's history.
 
 ## 7. Verify production
 
@@ -121,5 +140,5 @@ All must pass before pushing.
 - FreeFrame reports no version number (the API says `1.0.0`). Confirm the
   release by checking `git merge-base --is-ancestor <release tag> origin/main`,
   and ask the user to look for a feature new in that release on the live site.
-- Afterwards, `git rev-list --left-right --count origin/main...upstream/main`
-  should end in `0`.
+- Afterwards, `git rev-list --left-right --count origin/main...upstream/stable`
+  should end in `0`. (The same count against `upstream/main` will not, and that is expected.)

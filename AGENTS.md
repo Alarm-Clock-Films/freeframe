@@ -214,10 +214,12 @@ Rules for agents:
 
 ### Syncing this fork with upstream
 
-This repo is a fork of `Techiebutler/freeframe`. When GitHub says the fork is behind
-`Techiebutler/freeframe:main`, follow [`docs/fork-sync.md`](docs/fork-sync.md):
-merge (never rebase) upstream into a branch, keep both sides of each conflict, run the CI checks,
-and land it through a PR merged with **"Create a merge commit"**.
+This repo is a fork of `Techiebutler/freeframe`, and it follows upstream's **`stable`** branch
+(the last validated release), never upstream `main`: Vercel deploys this fork's `main` to
+production. When upstream publishes a new release, follow [`docs/fork-sync.md`](docs/fork-sync.md):
+merge (never rebase) `upstream/stable` into a branch, keep both sides of each conflict, run the CI
+checks, and land it through a PR merged with **"Create a merge commit"**. GitHub's "N commits behind
+`Techiebutler/freeframe:main`" banner is expected and is not a reason to sync.
 
 ---
 
