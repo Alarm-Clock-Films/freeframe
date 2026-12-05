@@ -1,15 +1,18 @@
 import logging
 import os
 import re
+import signal
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+import redis
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from .config import settings
-from .routers import auth, users, projects, upload, events, assets, me, comments, approvals, share, metadata, branding, instance_branding, notifications, admin, setup, folders, hls_proxy, instance_settings, cron
+from .routers import auth, users, projects, upload, events, assets, me, comments, approvals, share, share_verdicts, metadata, branding, instance_branding, notifications, admin, setup, folders, hls_proxy, instance_settings, cron
+from .services.event_service import allow_streams, end_streams
 from .services.s3_service import run_startup_bucket_setup
 from .services.email_service import mail_is_configured
 from .middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -42,6 +45,40 @@ class _DropQueryStringFilter(logging.Filter):
 # logger's handlers with its own (--access-logfile) but leaves its filters alone.
 logging.getLogger("uvicorn.access").addFilter(_DropQueryStringFilter())
 
+@contextmanager
+def _end_streams_on_stop():
+    """End the open event streams when the server is told to stop.
+
+    uvicorn closes its sockets on SIGTERM and then waits for open responses, and
+    runs the lifespan's own shutdown only after that, which an event stream holds
+    up for good. So this listens for the signal itself and passes it on. It does
+    nothing where there is no handler to pass it on to, or off the main thread
+    (the test client), where signals cannot be set."""
+    allow_streams()
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous = {
+            sig: handler
+            for sig in (signal.SIGTERM, signal.SIGINT)
+            if callable(handler := signal.getsignal(sig))
+        }
+
+    def stop(sig, frame):
+        try:
+            end_streams()
+        finally:  # whatever happens above, the server still has to hear the signal
+            previous[sig](sig, frame)
+
+    for sig in previous:
+        signal.signal(sig, stop)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            if signal.getsignal(sig) is stop:
+                signal.signal(sig, handler)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Run bucket setup off the request path (daemon thread) so a slow or unreachable
@@ -53,7 +90,13 @@ async def lifespan(app: FastAPI):
             "will FAIL until you configure SMTP or SES. See docs/deployment.md.",
             settings.mail_provider,
         )
-    yield
+    if settings.cors_allows_any_origin:
+        logging.getLogger("apps.api.startup").warning(
+            "CORS_ALLOW_ORIGINS=* allows credentialed requests from any origin. "
+            "Use an explicit allowlist, especially with browser refresh cookies enabled."
+        )
+    with _end_streams_on_stop():
+        yield
 
 _disable_docs = os.getenv("DISABLE_DOCS", "").lower() in ("true", "1", "yes")
 
@@ -127,6 +170,19 @@ async def _request_validation_error(request: Request, exc: RequestValidationErro
     )
 
 
+@app.exception_handler(redis.exceptions.ConnectionError)
+@app.exception_handler(redis.exceptions.TimeoutError)
+async def redis_unavailable(request: Request, exc: redis.exceptions.RedisError):
+    """What needs Redis and cannot go on without it, such as a sign-in code. The
+    rate limiters never get here: they let the request through."""
+    logging.getLogger("apps.api.redis").error("Redis is not available: %s: %s", type(exc).__name__, exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The server is not answering right now. Try again in a moment."},
+        headers={"Retry-After": "5"},
+    )
+
+
 app.add_middleware(GlobalRateLimitMiddleware)
 app.add_middleware(SetupGuardMiddleware)
 # add_middleware prepends, so the one added last runs first. CORS has to be
@@ -156,6 +212,7 @@ app.include_router(me.router)
 app.include_router(comments.router)
 app.include_router(approvals.router)
 app.include_router(share.router)
+app.include_router(share_verdicts.router)
 app.include_router(metadata.router)
 app.include_router(branding.router)
 app.include_router(notifications.router)
@@ -167,7 +224,8 @@ app.include_router(instance_settings.router)
 app.include_router(instance_branding.router)
 app.include_router(cron.router)
 
+# async, so that it needs none of the threads that busy routes share.
 @app.get("/health")
-def health():
+async def health():
     return {"status": "ok"}
 

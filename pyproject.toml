@@ -13,27 +13,28 @@ version = "0.0.0"
 description = "FreeFrame API (Vercel build manifest)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi==0.143.3",
-    "starlette==1.8.0",
+    "fastapi==0.163.2",
+    "starlette==1.10.0",
     "uvicorn[standard]==0.54.0",
-    "sqlalchemy==2.1.4",
-    "alembic==1.20.0",
+    "gunicorn==26.2.0",
+    "sqlalchemy==2.1.9",
+    "alembic==1.20.1",
     "psycopg2-binary==2.9.13",
-    "pydantic==2.14.1",
-    "pydantic-settings==2.16.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.3",
     "PyJWT==2.15.1",
     "cryptography==50.0.2",
     "bcrypt==4.3.0",
-    "python-multipart==0.0.32",
-    "boto3==1.43.115",
-    "botocore==1.43.115",
-    "celery[redis]==5.6.3",
-    "redis==5.3.1",
+    "python-multipart==0.0.34",
+    "boto3==1.44.9",
+    "botocore==1.44.9",
+    "celery[redis]==5.7.0",
+    "redis==6.4.0",
     "httpx==0.28.1",
-    "email-validator==2.3.0",
+    "email-validator==2.4.0",
     "jinja2==3.1.6",
-    "kombu==5.6.2",
-    "pyyaml==6.0.3",
+    "kombu==5.7.0",
+    "pyyaml==6.0.4",
     # Vercel SDK: Queues (the Celery broker on Vercel), Sandbox (transcoding)
     # and runtime helpers. Not used by Docker deployments.
     "vercel==0.12.1",
@@ -45,7 +46,7 @@ entrypoint = "apps.api.main:app"
 
 # Celery worker: one queue-triggered function that consumes every queue the
 # Celery app declares (transcoding, email_high, email_low, maintenance,
-# default), with Vercel Queues as the broker.
+# webhooks, default), with Vercel Queues as the broker.
 [[tool.vercel.subscribers]]
 entrypoint = "apps.api.tasks.worker:app"
 

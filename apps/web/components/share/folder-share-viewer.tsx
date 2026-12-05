@@ -1,5 +1,6 @@
 'use client'
 
+import { clearTokens } from '@/lib/auth'
 import * as React from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
@@ -14,7 +15,6 @@ import {
   Music,
   Loader2,
   MessageSquare,
-  Layers,
   PanelRightClose,
   PanelRightOpen,
   ArrowLeft,
@@ -26,6 +26,7 @@ import { useReview, type CreateCommentPayload } from '@/components/review/review
 import { useReviewStore } from '@/stores/review-store'
 import { fetchDownloadUrl, fetchShareDownloadOptions, handleDownload, triggerDownload } from './share-download'
 import { DownloadMenu } from '@/components/shared/download-menu'
+import { DurationBadge, VersionCountBadge } from '@/components/shared/asset-thumbnail-badges'
 import { CommentCountBadge } from '@/components/shared/comment-count-badge'
 import { ShareReviewScreen } from './share-review-screen'
 import { ShareBrandMark } from './share-brand-mark'
@@ -93,14 +94,6 @@ function formatShortDate(dateStr: string): string {
     month: 'short',
     day: 'numeric',
   })
-}
-
-function formatDuration(seconds: number): string {
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  const s = Math.floor(seconds % 60)
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
 function getAssetTypeIcon(assetType: string): React.ElementType {
@@ -299,24 +292,13 @@ function AssetGridCard({ asset, allowDownload, token, shareSession, isSelected, 
         )}
 
         {/* Version count badge — top left (only when multiple versions exist) */}
-        {(asset.version_count ?? 1) > 1 && (
-          <div className="absolute top-2 left-2 flex items-center gap-1 bg-bg-primary/80 backdrop-blur-sm rounded-md px-1.5 py-0.5" title={`${asset.version_count} versions`}>
-            <Layers className="h-3 w-3 text-text-primary" />
-            <span className="text-[10px] font-medium text-text-primary tabular-nums">{asset.version_count}</span>
-          </div>
-        )}
+        <VersionCountBadge count={asset.version_count} />
 
         {/* Comment count badge — bottom left */}
         <CommentCountBadge count={asset.comment_count} />
 
         {/* Duration badge — bottom right (video/audio) */}
-        {asset.duration_seconds != null && asset.duration_seconds > 0 && (
-          <div className="absolute bottom-2 right-2 bg-bg-primary/80 backdrop-blur-sm rounded-md px-1.5 py-0.5">
-            <span className="text-[10px] font-medium text-text-primary tabular-nums">
-              {formatDuration(asset.duration_seconds)}
-            </span>
-          </div>
-        )}
+        <DurationBadge seconds={asset.duration_seconds} />
 
         {/* Download button overlay */}
         {allowDownload && (
@@ -393,7 +375,7 @@ export interface GuestComment {
   guest_email: string
   author_name?: string
   author?: { id: string; name: string; avatar_url?: string | null; avatar_color?: string | null } | null
-  guest_author?: { id: string; name: string; email: string } | null
+  guest_author?: { id: string; name: string; email?: string | null } | null
   created_at: string
   timecode_start?: number | null
   replies?: GuestComment[]
@@ -876,14 +858,7 @@ export function FolderShareViewer({
                   </div>
                   <DropdownMenu.Item
                     onSelect={() => {
-                      // Ensure cookie is set from localStorage before navigating
-                      if (typeof window !== 'undefined') {
-                        const token = localStorage.getItem('ff_access_token')
-                        if (token) {
-                          document.cookie = `ff_access_token=${token}; path=/; max-age=${60 * 60 * 24 * 7}; SameSite=Lax`
-                        }
-                        window.location.href = withBasePath('/projects')
-                      }
+                      window.location.href = withBasePath('/projects')
                     }}
                     className="flex items-center gap-2 px-3 py-2 text-sm text-text-primary hover:bg-bg-tertiary cursor-pointer outline-none transition-colors"
                   >
@@ -891,12 +866,7 @@ export function FolderShareViewer({
                   </DropdownMenu.Item>
                   <DropdownMenu.Item
                     onSelect={() => {
-                      if (typeof window !== 'undefined') {
-                        localStorage.removeItem('ff_access_token')
-                        localStorage.removeItem('ff_refresh_token')
-                        document.cookie = 'ff_access_token=; path=/; max-age=0'
-                        window.location.href = withBasePath('/login')
-                      }
+                      void clearTokens()
                     }}
                     className="flex items-center gap-2 px-3 py-2 text-sm text-red-400 hover:bg-red-500/10 cursor-pointer outline-none transition-colors"
                   >

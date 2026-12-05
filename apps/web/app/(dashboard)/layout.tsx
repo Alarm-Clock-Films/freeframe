@@ -1,5 +1,6 @@
 "use client";
 
+import { AuthBootstrap } from "@/components/auth/auth-bootstrap";
 import * as React from "react";
 import { usePathname } from "next/navigation";
 import { useAuthStore } from "@/stores/auth-store";
@@ -20,6 +21,10 @@ export default function DashboardLayout({
 }: {
   children: React.ReactNode;
 }) {
+  return <AuthBootstrap><DashboardShell>{children}</DashboardShell></AuthBootstrap>;
+}
+
+function DashboardShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(true);
   const [commandOpen, setCommandOpen] = React.useState(false);
@@ -32,6 +37,11 @@ export default function DashboardLayout({
   // The asset viewer renders its own top bar, carrying both the header's role
   // and the attribution credit, so the shell supplies neither here.
   const isAssetViewer = /\/projects\/[^/]+\/assets\/[^/]+/.test(pathname);
+
+  // Settings is a full page of its own: it draws its own "Back to projects"
+  // link and section tabs, so the rail and the header (whose breadcrumb would
+  // repeat those tabs) stay out. `/projects/<id>/settings` is not this.
+  const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
 
   React.useEffect(() => {
     fetchUser();
@@ -63,19 +73,21 @@ export default function DashboardLayout({
       onDragOver={refuseFileDrag}
       onDrop={refuseFileDrag}
     >
-      <Sidebar
-        collapsed={sidebarCollapsed}
-        onToggle={() => setSidebarCollapsed((c) => !c)}
-      />
+      {!isSettings && (
+        <Sidebar
+          collapsed={sidebarCollapsed}
+          onToggle={() => setSidebarCollapsed((c) => !c)}
+        />
+      )}
 
       {/* Main content area */}
       <main
         className={cn(
           "flex flex-1 flex-col overflow-hidden transition-[margin] duration-200 ease-spring",
-          sidebarCollapsed ? "ml-[52px]" : "ml-[220px]",
+          isSettings ? "ml-0" : sidebarCollapsed ? "ml-[52px]" : "ml-[220px]",
         )}
       >
-        {!isAssetViewer && <Header onSearchOpen={() => setCommandOpen(true)} />}
+        {!isAssetViewer && !isSettings && <Header onSearchOpen={() => setCommandOpen(true)} />}
 
         <div className="relative flex-1 overflow-y-auto">{children}</div>
       </main>

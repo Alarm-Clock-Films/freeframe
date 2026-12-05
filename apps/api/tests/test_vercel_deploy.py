@@ -141,10 +141,22 @@ def test_worker_entrypoint_registers_every_routed_task():
     registered = set(app.tasks)
     for name in ("apps.api.tasks.transcode_tasks.process_asset", "apply_watermark",
                  "reap_stale_uploads", "cleanup_soft_deleted", "send_due_date_reminders",
-                 "apps.api.tasks.email_tasks.send_magic_code_email"):
+                 "apps.api.tasks.email_tasks.send_magic_code_email",
+                 "backfill_media_derived_size", "apps.api.tasks.webhook_tasks.deliver_webhook"):
         assert name in registered, name
     queues = {q.name for q in app.conf.task_queues}
-    assert {"transcoding", "email_high", "email_low", "maintenance", "default"} <= queues
+    assert {"transcoding", "email_high", "email_low", "maintenance", "default", "webhooks"} <= queues
+
+
+def test_worker_entrypoint_imports_every_task_module_the_app_includes():
+    """The subscriber only knows the tasks worker.py imports; `include=` is read
+    by a classic `celery worker` alone. A module added upstream must be added there."""
+    import sys
+    import apps.api.tasks.worker  # noqa: F401
+    from apps.api.tasks.celery_app import celery_app
+
+    for module in celery_app.conf.include:
+        assert module in sys.modules, module
 
 
 def test_every_task_publishes_through_the_freeframe_app():
@@ -472,7 +484,8 @@ def test_sandbox_runner_runs_the_task_eagerly(monkeypatch):
     from apps.api.tasks import sandbox_runner, transcode_tasks
     from apps.api.tasks.celery_app import celery_app
 
-    monkeypatch.setattr(celery_app.conf, "task_always_eager", False)
+    # setitem, not setattr: Celery 5.7's Settings no longer reports an unset key as an attribute.
+    monkeypatch.setitem(celery_app.conf, "task_always_eager", False)
     result = MagicMock()
     result.failed.return_value = False
     with patch.object(transcode_tasks.process_asset, "apply", return_value=result) as apply:

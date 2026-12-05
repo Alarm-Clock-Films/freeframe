@@ -21,6 +21,8 @@ celery_app = Celery(
         "apps.api.tasks.reminder_tasks",
         "apps.api.tasks.email_tasks",
         "apps.api.tasks.cleanup_tasks",
+        "apps.api.tasks.storage_tasks",
+        "apps.api.tasks.webhook_tasks",
     ],
 )
 
@@ -46,6 +48,7 @@ celery_app.conf.update(
         Queue("email_high"),   # Magic codes, invites - immediate
         Queue("email_low"),    # Mentions, comments - can be delayed
         Queue("maintenance"),  # Housekeeping - long, I/O heavy, latency-insensitive
+        Queue("webhooks"),     # Outgoing webhook deliveries - retried, can wait
     ),
     task_default_queue="default",
     task_ignore_result=settings.uses_vercel_queues,
@@ -62,10 +65,16 @@ celery_app.conf.update(
         "cleanup_soft_deleted": {"queue": "maintenance"},
         "requeue_stuck_processing": {"queue": "maintenance"},
         "sweep_orphan_s3": {"queue": "maintenance"},
+        # A listing per unmeasured version: long, I/O heavy, latency-insensitive.
+        "backfill_media_derived_size": {"queue": "maintenance"},
         # Not housekeeping: this one is dispatched from a request handler and
         # is a full FFmpeg re-encode, so it belongs with the other transcoding
         # work rather than behind an hour-long bucket sweep.
         "apply_watermark": {"queue": "transcoding"},
+        # Its own queue, consumed by the `webhook_worker` service alone, so a slow
+        # or dead endpoint never holds a transcode, an email, or a housekeeping
+        # slot and the queue can be scaled apart.
+        "apps.api.tasks.webhook_tasks.*": {"queue": "webhooks"},
         "apps.api.tasks.email_tasks.send_magic_code_email": {"queue": "email_high"},
         "apps.api.tasks.email_tasks.send_invite_email": {"queue": "email_high"},
         "apps.api.tasks.email_tasks.send_mention_email": {"queue": "email_low"},
