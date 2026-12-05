@@ -181,8 +181,8 @@ def safe_raw_extension(original_filename: str, mime_type: str) -> str:
 
 class InitiateUploadRequest(BaseModel):
     project_id: uuid.UUID
-    asset_name: str
-    original_filename: str
+    asset_name: str = Field(max_length=255)
+    original_filename: str = Field(max_length=500)
     mime_type: str
     # gt=0 because a zero or negative value otherwise reaches upload_guard_error
     # and the client's ceil(size / chunk) arithmetic, where it produces a part
@@ -202,6 +202,7 @@ class InitiateUploadResponse(BaseModel):
 
 class PresignPartRequest(BaseModel):
     s3_key: str
+    # No max_length below the column's width: R2's upload ids are 343 characters (#637).
     upload_id: str
     part_number: int  # 1-indexed
 
@@ -215,6 +216,7 @@ class UploadPart(BaseModel):
 
 class CompleteUploadRequest(BaseModel):
     s3_key: str
+    # No max_length below the column's width: R2's upload ids are 343 characters (#637).
     upload_id: str
     asset_id: uuid.UUID
     version_id: uuid.UUID
@@ -230,6 +232,7 @@ class CompleteUploadResponse(BaseModel):
 
 class AbortUploadRequest(BaseModel):
     s3_key: str
+    # No max_length below the column's width: R2's upload ids are 343 characters (#637).
     upload_id: str
     version_id: uuid.UUID
     # A person pressing Discard, as opposed to an upload that gave up. The two

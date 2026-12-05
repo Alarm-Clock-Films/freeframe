@@ -18,8 +18,10 @@ from . import (  # noqa: F401  (imported to register the tasks)
     cleanup_tasks,
     email_tasks,
     reminder_tasks,
+    storage_tasks,
     transcode_tasks,
     watermark_tasks,
+    webhook_tasks,
 )
 
 app = celery_app

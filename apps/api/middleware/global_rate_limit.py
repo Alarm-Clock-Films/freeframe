@@ -19,11 +19,13 @@ import asyncio
 import weakref
 
 import jwt
+import redis
 import redis.asyncio as aioredis
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ..config import settings
+from ..services.redis_service import limiter_paused, pause_limiter_after
 
 # Limits per window — tuned for media-review workflows where a single folder
 # page can trigger 10+ paginated asset fetches plus SWR calls for project,
@@ -90,7 +92,12 @@ class GlobalRateLimitMiddleware:
         action = "global_w" if is_write else "global_r"
         limit = WRITE_LIMIT if is_write else READ_LIMIT
 
-        # Check rate limit
+        # Check rate limit. One awaited round trip with a short timeout (see the
+        # module docstring). After Redis times out the limiter pauses for a
+        # moment, and everything behind it passes without waiting again.
+        if limiter_paused():
+            await self.app(scope, receive, send)
+            return
         allowed, retry_after = await self._check(identity, action, limit)
         if not allowed:
             response = JSONResponse(
@@ -138,10 +145,18 @@ class GlobalRateLimitMiddleware:
             pipe.set(key, 0, nx=True, ex=WINDOW_SECONDS)
             pipe.incr(key)
             pipe.ttl(key)
-            _, count, ttl = await pipe.execute()
+            # Bounded as a whole, not only per socket read: concurrent checks
+            # against a Redis that has stopped answering queue inside the client
+            # and would otherwise time out one after another (a burst of 50
+            # took 50 timeouts). This way they all give up together.
+            _, count, ttl = await asyncio.wait_for(pipe.execute(), REDIS_TIMEOUT_SECONDS)
             if int(count) > max_requests:
                 return False, max(int(ttl), 1)
             return True, 0
-        except Exception:
+        except asyncio.TimeoutError:
+            pause_limiter_after(redis.exceptions.TimeoutError("global rate limit check timed out"))
+            return True, 0
+        except Exception as exc:
+            pause_limiter_after(exc)
             # Fail open — allow the request if Redis is unavailable
             return True, 0

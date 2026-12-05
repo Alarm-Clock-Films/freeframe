@@ -62,6 +62,7 @@ const nextConfig = {
   },
   // The Docker images run the standalone server; Vercel builds its own output.
   output: onVercel ? undefined : 'standalone',
+  poweredByHeader: false,
   images: {
     remotePatterns: [
       {

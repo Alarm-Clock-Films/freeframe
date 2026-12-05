@@ -16,7 +16,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PROD_COMPOSE = REPO_ROOT / "docker-compose.prod.yml"
 API_DOCKERFILE = REPO_ROOT / "apps/api/Dockerfile.prod"
-CELERY_SERVICES = ("worker", "email_worker", "maintenance_worker", "beat")
+CELERY_SERVICES = ("worker", "email_worker", "webhook_worker", "maintenance_worker", "beat")
 
 
 def _prod_services():
@@ -54,6 +54,17 @@ def test_api_image_gunicorn_writes_an_access_log():
     text = API_DOCKERFILE.read_text()
     cmd = text[text.index('CMD ["gunicorn"'):]
     assert '"--access-logfile", "-"' in cmd
+
+
+def test_api_image_runtime_user_gets_a_home_directory():
+    """gunicorn's arbiter puts its control socket under `$HOME/.gunicorn`, and
+    `adduser --no-create-home` leaves a passwd entry whose home does not exist,
+    so the arbiter logged `Control server error: [Errno 13] Permission denied`.
+    """
+    lines = API_DOCKERFILE.read_text().splitlines()
+    [user] = [line.split()[1] for line in lines if line.startswith("USER ")]
+    [adduser] = [line for line in lines if "adduser" in line and user in line]
+    assert "--no-create-home" not in adduser, adduser
 
 
 def _emit_like_uvicorn(path_with_query: str) -> list[str]:

@@ -23,9 +23,10 @@ Switched to following `stable` only: 2026-11-28. At that point the fork's `main`
 was upstream v1.22.2 (= `upstream/stable`) plus the fork's own commits, with none of
 upstream main's unreleased commits.
 
-Last done: 2026-11-27, bringing in only the v1.22.2 release tag (the v1.22.1 and
-v1.22.2 security fixes), not upstream main (branch `claude/pensive-meitner-9gbole`).
-Before that: 2026-10-31, v1.22.0 (branch `claude/nice-tesla-vebkla`);
+Last done: 2026-12-05, v1.23.1 (branch `claude/nice-ride-xkdok0`).
+Before that: 2026-11-27, only the v1.22.2 release tag (the v1.22.1 and v1.22.2
+security fixes), not upstream main (branch `claude/pensive-meitner-9gbole`);
+2026-10-31, v1.22.0 (branch `claude/nice-tesla-vebkla`);
 2026-10-25, v1.21.0 (PR Alarm-Clock-Films/freeframe#17).
 
 ## 1. Measure the gap
@@ -72,6 +73,12 @@ Known hotspots and how they were settled:
 | `apps/web/stores/branding-store.ts` | Keep the fork's `cached` flag, `brandingFetchedAt` and `FETCH_TIMEOUT_MS`, which drive first-paint branding. Logo URLs are stable since v1.21.0, so add no expiry. |
 | `apps/web/app/layout.tsx` | Keep the fork's Vercel Insights and noindex alongside upstream's changes. Both sides export `dynamic = "force-dynamic"`; keep one, or the build fails. |
 | `apps/web/proxy.ts` | Keep the fork's `new URL(..., request.url)` (it resolves a relative `/api`) with upstream's `API_INTERNAL_URL` and timeout. Tests reading `fetch`'s first argument compare it with `String(...)`. |
+| `apps/web/lib/server-api.ts` | Upstream's shared server-side API address. The fork's `serverApiBase()` lives here (a relative `/api` is resolved against the visitor's own origin on Vercel); `branding-server.ts` and `app/s/[code]/page.tsx` fetch through it, not through `INTERNAL_API_URL`. |
+| `apps/api/middleware/global_rate_limit.py` | The fork's plain-ASGI limiter with its own asyncio client stays; add upstream's `limiter_paused()` / `pause_limiter_after()`. The whole check is bounded by `asyncio.wait_for`, or a burst against a silent Redis times out one request after another. `test_redis_unavailable.py` is written against this design. |
+| `apps/api/services/permissions.py` | The fork's one-query `asset_access_reason` and two-query `accessible_asset_ids` carry upstream's access paths (instance admin last) and audit (`accessible_asset_ids(..., audited=True)` in `GET /assets/batch`). |
+| `apps/api/routers/notifications.py` | Upstream's joined query and thread check, done per page in bulk (`_listed_comment_ids`, authors and guests loaded together) so `test_small_query_savings.py` stays constant. |
+| `pyproject.toml` | The Vercel dependency list must match `apps/api/requirements.txt` pin for pin (gunicorn included); copy upstream's bumps across. |
+| `apps/api/tasks/worker.py` | Import every module in `celery_app`'s `include=` list, or the Vercel subscriber never registers its tasks. |
 | Any web component | Upstream's layout, with the fork's readable accent text: on `bg-accent`, use `text-accent-fg` / `text-accent-fg-inverse` / `text-accent-fg-primary` instead of `text-white` / `text-text-inverse`. |
 | A file upstream deleted that the fork edited | Accept the delete and carry the fork's edit to wherever upstream moved that code. |
 
@@ -93,6 +100,10 @@ user before picking one.
 - **Fork tests that mock code upstream rewrote** (for example
   `test_vercel_deploy.py` patching the Celery dispatch). Update the test to
   the new mechanism; never delete or skip it.
+- **The same fix on both sides.** Upstream re-lands release-line fixes on main
+  (#669 brought v1.22.2 into main), and the fork already has them from the tag. Git
+  can merge both copies cleanly into a duplicate block; `tsc` caught one in
+  `share-link-detail.tsx`. Check Python files for duplicate definitions too.
 - **Migrations:** there must be exactly one Alembic head. If both sides added
   a revision off the same parent, add a merge migration.
 - **Vercel Sandbox:** `services/vercel_sandbox.py` forwards every Settings
