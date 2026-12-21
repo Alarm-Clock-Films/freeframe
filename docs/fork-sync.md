@@ -18,6 +18,14 @@ The fork carries its own changes (Vercel deployment, BotID, security headers,
 sign-in code limits, branding first-paint, accent text colours, Delete forever
 in the trash, and more). Upstream keeps shipping releases. The goal is always:
 **keep all fork changes, add the newest upstream stable release, land it through a PR.**
+Two standing rules shape every sync:
+
+- **Production is Vercel, not Docker.** Upstream builds and tests for Docker
+  Compose. Every new upstream feature has to be checked against the fork's
+  Vercel deployment and adapted where it needs to be (step 4a), not only merged.
+- **Upstream's security fixes win over the fork's.** When an upstream release
+  fixes something the fork already fixed itself, take upstream's fix and retire
+  the fork's (step 3a).
 
 Switched to following `stable` only: 2026-11-28. At that point the fork's `main`
 was upstream v1.22.2 (= `upstream/stable`) plus the fork's own commits, with none of
@@ -97,6 +105,43 @@ reapplying the fork's diff from `git diff <merge-base> origin/main -- <file>`.
 When both sides changed the same logic and keeping both is impossible, ask the
 user before picking one.
 
+## 3a. Security fixes: prefer upstream's
+
+The fork carries security fixes of its own (the `### Security` entries under
+`[Unreleased]` in `CHANGELOG.md`). When an upstream release fixes the same
+problem, **upstream's fix replaces the fork's**, even when the fork's is older,
+stricter or merged without conflict. Upstream's version is the one its
+maintainers review, test and keep fixing; a fork-only copy drifts, and two
+guards for one problem are twice the code to get wrong.
+
+For each `### Security` entry in the upstream release notes (and each upstream
+commit titled `fix(security)`, `security:` or naming a CVE / GHSA):
+
+1. Find whether the fork already covers it: search the fork's `[Unreleased]`
+   Security entries and `git log --oneline upstream/stable..origin/main` for the
+   same endpoint, setting or file.
+2. If it does, resolve to **upstream's** implementation: take upstream's code,
+   remove the fork's now-redundant code path, its fork-only settings (and their
+   lines in `config.py`, `.env.example` and the docs) and its CHANGELOG entry.
+   Keep any fork test that still passes against upstream's code (it is extra
+   coverage); rewrite one that only tested the fork's internals to test the
+   behaviour instead. Never just delete it.
+3. If the fork's fix covered **more** than upstream's (another endpoint, a
+   tighter limit), keep only the part upstream doesn't cover, built on top of
+   upstream's mechanism, not as a second parallel one. Say so in the merge
+   commit and the PR.
+4. If upstream's fix doesn't work on Vercel as it stands (it needs a process,
+   binary or file system a function doesn't have), keep upstream's fix and add
+   the smallest Vercel adapter for it (step 4a); don't fall back to the fork's fix.
+5. List every superseded fork fix in the merge commit and PR body: what the
+   fork had, what upstream ships, what was removed.
+
+The v1.24.1 sync is the pattern: upstream's `input_policy.upload_input_args`
+replaced the fork's `input_protocol_whitelist_args` / `local_input_args` (see the
+`packages/transcoder/*` row above). Fork-only protections upstream has no
+equivalent for (BotID, security headers, the per-address sign-in code limit)
+stay until upstream ships one.
+
 ## 4. Find what merged cleanly but still breaks
 
 - **New upstream UI against fork rules.** Sweep files upstream added or changed for
@@ -117,6 +162,39 @@ user before picking one.
 - **Vercel Sandbox:** `services/vercel_sandbox.py` forwards every Settings
   variable and `TRANSCODER_*` automatically. A new upstream transcoder
   setting read with `os.getenv` under another prefix needs adding there.
+
+## 4a. Check every new upstream feature against Vercel
+
+Upstream ships for Docker Compose. Something that works there can merge
+cleanly, pass CI, and still fail in production on Vercel. Go through the
+release notes' `Added` and `Changed` entries and `git diff --stat <merge-base>
+upstream/stable`, and for each new feature check the list below against
+[deployment-vercel.md](deployment-vercel.md). Make the tweaks in the sync PR
+(or a follow-up PR, if large) so the feature works on the fork's deployment:
+
+| Upstream adds… | On Vercel it needs… |
+|---|---|
+| A new Celery task, or a new module in `celery_app`'s `include=` | An import in `apps/api/tasks/worker.py`, so the queue subscriber registers it. Dispatch through `send_task_safe`. |
+| A new `beat_schedule` entry in `tasks/celery_app.py` | A matching endpoint in `apps/api/routers/cron.py` and a `crons` entry in `vercel.json` (Vercel has no beat). |
+| A new setting or env var | Add it to the Vercel project's Environment Variables if its default is wrong for Vercel, and note it in the "Environment variables" section of `deployment-vercel.md`. Check whether `running_on_vercel` should change its default (as `frontend_url` does). |
+| New code that runs FFmpeg, ffprobe or another binary in the API or a task | It has to run in the **Vercel Sandbox** (the API function has no FFmpeg): route it through `services/vercel_sandbox.py` like `services/thumbnail_render.py` does for thumbnails. |
+| Changes under `apps/api/**` or `packages/transcoder/**` that the sandbox runs | The `Worker image` workflow (`.github/workflows/worker-image.yml`) rebuilds the sandbox image on push to `main`; after merging, check that run succeeded before calling the sync done. A new `TRANSCODER_*`-style setting read with `os.getenv` under another prefix needs forwarding in `vercel_sandbox.py`. |
+| A new long-running background process, daemon or extra Docker service | No equivalent on Vercel. Redesign it as a queued task, a cron job or a sandbox run, and ask the user if none fits. |
+| A long-lived connection (SSE, WebSocket, long polling) | SSE streams end at `SSE_MAX_STREAM_SECONDS` and reconnect; WebSockets are not supported by Vercel Functions. |
+| Files written to local disk to be read later | Only `/tmp` is writable, per invocation. Use S3. |
+| Request bodies sent through the API larger than 4.5 MB | Vercel refuses them. Use a presigned upload straight to the bucket. |
+| A new Python dependency in `apps/api/requirements.txt` | The same pin in `pyproject.toml` (step 3 table). A dependency needing a system library may not install on Vercel's Python runtime. |
+| A new web route, middleware, `next.config` or server-side fetch | Server code must reach the API through `serverApiBase()` (`lib/server-api.ts`), never `INTERNAL_API_URL` / `http://api:8000`. `NEXT_PUBLIC_BASE_PATH` isn't supported on Vercel. |
+| A new top-level path the API serves (outside `/api`) | A rewrite in `vercel.json`, or it is routed to the web service. |
+| A new Alembic migration | Runs at build time through `apps/api/scripts/vercel_build.py`. A slow data migration on a big table can time out the build; flag it to the user before merging. |
+| New Docker-only files (compose files, `install.sh`, `deploy/**`) | Nothing on Vercel. Take them as they are; they keep the fork mergeable. |
+
+Record what was checked in the PR body under a **Vercel** heading: each new
+upstream feature, and either "works unchanged on Vercel" or the tweak made. If a
+feature needs something only the user can do (a Vercel environment variable,
+a plan upgrade, a Marketplace integration, a new cron limit on Hobby), say so
+plainly in the PR and in chat, and note it in `deployment-vercel.md`. If a
+feature can't work on Vercel at all, say so rather than merge it half-working.
 
 ## 5. Run the CI checks locally
 
@@ -148,6 +226,9 @@ All must pass before pushing.
 - Commit the merge as `chore: merge upstream Techiebutler/freeframe stable (vX.Y.Z) into the fork`,
   listing each conflict and how it was resolved.
 - Open a PR into the fork's `main`. Its body follows `.github/PULL_REQUEST_TEMPLATE.md`.
+  Add two sections to it: **Vercel** (step 4a: each new feature and the tweak it
+  needed, and anything the user must change in the Vercel dashboard) and
+  **Superseded fork security fixes** (step 3a, or "none").
 - Merge with **"Create a merge commit"**, never Squash or Rebase. Only a merge
   commit records upstream's release commits as included in the fork's history.
 
@@ -159,5 +240,8 @@ All must pass before pushing.
 - FreeFrame reports no version number (the API says `1.0.0`). Confirm the
   release by checking `git merge-base --is-ancestor <release tag> origin/main`,
   and ask the user to look for a feature new in that release on the live site.
+- Check that the `Worker image` workflow run for the merge commit succeeded if
+  the release touched `apps/api/**` or `packages/transcoder/**`, and that any
+  Vercel environment variables the PR asked for are set before the deploy.
 - Afterwards, `git rev-list --left-right --count origin/main...upstream/stable`
   should end in `0`. (The same count against `upstream/main` will not, and that is expected.)
