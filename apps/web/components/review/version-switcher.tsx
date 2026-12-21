@@ -3,11 +3,13 @@
 import * as React from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import * as Tooltip from '@radix-ui/react-tooltip'
-import { AlertCircle, Loader2, CheckCircle2, ChevronDown, MoreHorizontal, RotateCcw, Trash2 } from 'lucide-react'
+import { AlertCircle, Loader2, CheckCircle2, ChevronDown, MoreHorizontal, Pin, RotateCcw, Trash2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { api, ApiError } from '@/lib/api'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { menuContentClass, menuDangerItemClass, menuItemClass, useAfterClose } from '@/components/shared/item-menu'
+import { DownloadSubmenu } from '@/components/shared/download-menu'
+import { downloadAsset, fetchAssetDownloadOptions } from '@/lib/asset-download'
 import { useReviewStore } from '@/stores/review-store'
 import type { AssetVersion, AssetVersionStatus, DeletedAssetVersion } from '@/types'
 
@@ -37,7 +39,7 @@ export const versionStatusConfig: Record<
   },
 }
 
-/** What deleting or restoring a version answers with. */
+/** What deleting, restoring or setting the current version answers with. */
 interface VersionChangeResponse {
   latest_version: AssetVersion | null
 }
@@ -77,16 +79,43 @@ export function deleteVersionBlocker(version: AssetVersion, versions: AssetVersi
   return others.length > 0 ? 'Asset needs at least 1 playable version.' : 'Asset needs at least 1 version.'
 }
 
+/**
+ * The version an editor set as current, when that setting is in effect, else
+ * null. The server marks `is_current` on the version share links and the
+ * review page open with, which without a setting is the newest ready one, so
+ * the two differ exactly when a setting changes something.
+ */
+export function versionSetAsCurrent(versions: AssetVersion[]): AssetVersion | null {
+  const current = versions.find((v) => v.is_current)
+  const newestReady = versions
+    .filter((v) => v.processing_status === 'ready')
+    .sort((a, b) => b.version_number - a.version_number)[0]
+  return current && current.id !== newestReady?.id ? current : null
+}
+
 interface VersionSwitcherProps {
   versions: AssetVersion[]
   className?: string
   /**
-   * Show each version's ⋯ menu (delete, restore) and the deleted versions that
-   * can still be restored. Only for editors and above; never on a share page.
+   * Show each version's ⋯ menu (set as current, delete, restore) and the
+   * deleted versions that can still be restored. Only for editors and above;
+   * never on a share page.
    */
   canDelete?: boolean
-  /** Called once a version is deleted or restored, with what the server now reports as latest. */
+  /**
+   * Offer Download in the ⋯ menu of each version that is ready, with the
+   * choice of files the server allows for that version. For everyone who can
+   * open the asset in the app, as on the project page; a share page has its
+   * own Download, which follows the link's settings.
+   */
+  canDownload?: boolean
+  /**
+   * Called once a version is deleted, restored or set as current, with what
+   * the server now reports as latest.
+   */
   onVersionsChanged?: (latest: AssetVersion | null) => void
+  /** Called once `version` is the current version, so the page can say so. */
+  onCurrentVersionSet?: (version: AssetVersion) => void
   /**
    * Called when the version on screen was deleted and the switcher moved to
    * `now`, so the page can say so. Nothing else ever changes the view.
@@ -102,16 +131,17 @@ const rowItemClass =
   'flex-1 flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-sm cursor-pointer outline-none transition-colors'
 
 export function VersionSwitcher({
-  versions, className, canDelete = false, onVersionsChanged, onShownVersionDeleted,
+  versions, className, canDelete = false, canDownload = false, onVersionsChanged, onShownVersionDeleted, onCurrentVersionSet,
 }: VersionSwitcherProps) {
   const currentVersion = useReviewStore((s) => s.currentVersion)
   const setCurrentVersion = useReviewStore((s) => s.setCurrentVersion)
   const [pendingDelete, setPendingDelete] = React.useState<AssetVersion | null>(null)
   const [deleteError, setDeleteError] = React.useState<string | null>(null)
   const [deleted, setDeleted] = React.useState<DeletedAssetVersion[]>([])
-  const [restoreError, setRestoreError] = React.useState<string | null>(null)
-  // Held here so a restore can keep the menu open until it has an answer: a
-  // refusal is shown in the menu, a success closes it.
+  const [menuError, setMenuError] = React.useState<string | null>(null)
+  // Held here so a restore or setting the current version can keep the menu
+  // open until it has an answer: a refusal is shown in the menu, a success
+  // closes it.
   const [menuOpen, setMenuOpen] = React.useState(false)
   const triggerRef = React.useRef<HTMLButtonElement>(null)
   // A pick that opens a dialog runs once the menu has closed (see useAfterClose).
@@ -153,12 +183,15 @@ export function VersionSwitcher({
       setDeleteError(err instanceof ApiError ? err.detail : 'Could not delete this version.')
       throw err
     }
-    // The deleted version cannot stay on screen. Move to the newest one left
-    // that can be watched, which is what opening the asset would pick, and to
-    // the server's latest when none of them is ready.
+    // The deleted version cannot stay on screen. Move to what opening the
+    // asset would pick: the current version if it is another one, else the
+    // newest one left that can be watched (deleting the current version ends
+    // the setting), and the server's latest when none of them is ready.
     const remaining = sorted.filter((v) => v.id !== target.id)
     const next =
-      [...remaining].reverse().find((v) => v.processing_status === 'ready') ?? latest
+      remaining.find((v) => v.is_current) ??
+      [...remaining].reverse().find((v) => v.processing_status === 'ready') ??
+      latest
     if (useReviewStore.getState().currentVersion?.id === target.id) {
       if (next) setCurrentVersion(next)
       onShownVersionDeleted?.(target, next)
@@ -167,8 +200,29 @@ export function VersionSwitcher({
     onVersionsChanged?.(latest)
   }
 
+  async function setAsCurrent(target: AssetVersion) {
+    setMenuError(null)
+    let latest: AssetVersion | null
+    try {
+      const res = await api.put<VersionChangeResponse>(
+        `/assets/${target.asset_id}/current-version`, { version_id: target.id },
+      )
+      latest = res?.latest_version ?? null
+    } catch (err) {
+      setMenuError(
+        `v${target.version_number}: ${err instanceof ApiError ? err.detail : 'Could not set the current version.'}`,
+      )
+      return
+    }
+    // The view stays where it is: what is on screen is the viewer's choice,
+    // the current version is what everyone else opens with.
+    setMenuOpen(false)
+    onVersionsChanged?.(latest)
+    onCurrentVersionSet?.(target)
+  }
+
   async function restore(target: DeletedAssetVersion) {
-    setRestoreError(null)
+    setMenuError(null)
     let latest: AssetVersion | null
     try {
       const res = await api.post<VersionChangeResponse>(
@@ -176,7 +230,7 @@ export function VersionSwitcher({
       )
       latest = res?.latest_version ?? null
     } catch (err) {
-      setRestoreError(
+      setMenuError(
         `v${target.version_number}: ${err instanceof ApiError ? err.detail : 'Could not restore this version.'}`,
       )
       refreshDeleted()
@@ -203,7 +257,13 @@ export function VersionSwitcher({
     ...sorted.map((version): Row => ({ kind: 'live', version })),
     ...shownDeleted.map((version): Row => ({ kind: 'deleted', version })),
   ].sort((a, b) => a.version.version_number - b.version.version_number)
-  const hasMenu = rows.length > 1
+  const downloadable = (v: AssetVersion) => canDownload && v.processing_status === 'ready'
+  // With one version there is nothing to switch to, but where it can be
+  // downloaded the menu still opens for it: Download is looked for here.
+  const hasMenu = rows.length > 1 || sorted.some(downloadable)
+  // A row without a ⋯ keeps its place, so the status column lines up.
+  const someRowHasActions = canDelete || sorted.some(downloadable)
+  const pinnedVersion = versionSetAsCurrent(sorted)
 
   return (
     <div className={cn('flex items-center gap-1.5', className)}>
@@ -211,7 +271,7 @@ export function VersionSwitcher({
       <DropdownMenu.Root
         open={menuOpen}
         onOpenChange={(open) => {
-          if (open) setRestoreError(null)
+          if (open) setMenuError(null)
           setMenuOpen(open)
         }}
       >
@@ -280,6 +340,13 @@ export function VersionSwitcher({
                   version.processing_status === 'uploading' ||
                   version.processing_status === 'processing'
                 const blocker = canDelete ? deleteVersionBlocker(version, sorted) : null
+                // Only a ready version can be the current one, and the current
+                // one has nothing to be set to. Labelled only while a setting
+                // is in effect: without one, the current version is simply the
+                // newest ready one, and a label on it would say nothing.
+                const isCurrent = pinnedVersion?.id === version.id
+                const settable = version.processing_status === 'ready' && row.version.is_current === false
+                const canDownloadThis = downloadable(version)
                 return (
                   <div key={version.id} data-testid={`version-row-v${version.version_number}`} className="flex items-center gap-0.5 mx-1">
                     <DropdownMenu.Item
@@ -293,7 +360,14 @@ export function VersionSwitcher({
                         isDisabled && 'opacity-50 cursor-not-allowed',
                       )}
                     >
-                      <span>v{version.version_number}</span>
+                      <span className="inline-flex items-center gap-1.5">
+                        v{version.version_number}
+                        {isCurrent && (
+                          <span className="rounded px-1 py-px text-[10px] font-medium leading-none bg-accent/15 text-accent">
+                            Current
+                          </span>
+                        )}
+                      </span>
                       <span
                         className={cn('inline-flex items-center gap-1 text-[11px]', statusCfg.className)}
                         title={statusCfg.label}
@@ -302,26 +376,62 @@ export function VersionSwitcher({
                         {statusCfg.label}
                       </span>
                     </DropdownMenu.Item>
-                    {canDelete && (
-                      <VersionActions version={version.version_number} unavailable={blocker}>
-                        <DropdownMenu.Item
-                          className={menuDangerItemClass}
-                          onSelect={() => schedule(() => {
-                            setDeleteError(null)
-                            setPendingDelete(version)
-                          })}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Delete version
-                        </DropdownMenu.Item>
+                    {canDelete || canDownloadThis ? (
+                      // With Download on offer the ⋯ always opens, and a
+                      // refused Delete says why inside it instead.
+                      <VersionActions version={version.version_number} unavailable={canDownloadThis ? null : blocker}>
+                        {canDownloadThis && (
+                          <DownloadSubmenu
+                            // Three menus side by side are wider than the room
+                            // right of the switcher often is, and Radix then
+                            // flips the list of files over the versions. Laid
+                            // over this ⋯ menu instead, it leaves them in view,
+                            // and says which version it is for.
+                            label={`Download v${version.version_number}`}
+                            overParent={ACTIONS_MENU_MIN_WIDTH}
+                            load={() => fetchAssetDownloadOptions(version.asset_id, version.id)}
+                            onPick={(rendition) => {
+                              // Silent on failure, like Download on the project page.
+                              downloadAsset(version.asset_id, rendition, false, version.id).catch(() => {})
+                            }}
+                          />
+                        )}
+                        {canDelete && settable && (
+                          <DropdownMenu.Item
+                            className={menuItemClass}
+                            onSelect={(e) => {
+                              e.preventDefault()
+                              void setAsCurrent(row.version)
+                            }}
+                          >
+                            <Pin className="h-3.5 w-3.5 text-text-tertiary" />
+                            Set as current version
+                          </DropdownMenu.Item>
+                        )}
+                        {canDelete && (blocker ? (
+                          <DeleteUnavailable reason={blocker} />
+                        ) : (
+                          <DropdownMenu.Item
+                            className={menuDangerItemClass}
+                            onSelect={() => schedule(() => {
+                              setDeleteError(null)
+                              setPendingDelete(version)
+                            })}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete version
+                          </DropdownMenu.Item>
+                        ))}
                       </VersionActions>
+                    ) : (
+                      someRowHasActions && <span aria-hidden data-testid="version-actions-placeholder" className="h-8 w-7 shrink-0" />
                     )}
                   </div>
                 )
               })}
-              {restoreError && (
+              {menuError && (
                 <p role="alert" className="mx-1 px-2.5 pt-1 text-[11px] text-status-error max-w-[240px]">
-                  {restoreError}
+                  {menuError}
                 </p>
               )}
             </DropdownMenu.Content>
@@ -355,6 +465,16 @@ export function VersionSwitcher({
   )
 }
 
+// menuContentClass's min-w-[200px], less the margin of the entry the list of
+// files opens from.
+const ACTIONS_MENU_MIN_WIDTH = 190
+
+// While Download's list of files lies over this menu, the menu is hidden
+// rather than show round its edges. It stays in place, so its Download entry
+// keeps the focus it may have; what the list leaves uncovered of it is its
+// padding or a greyed-out Delete, which a click there does nothing with.
+const hiddenUnderFilesClass = '[&:has([data-over-parent][data-state=open])]:opacity-0'
+
 const actionsTriggerClass =
   'flex items-center justify-center h-8 w-7 shrink-0 rounded-lg text-text-tertiary outline-none cursor-pointer data-[highlighted]:bg-bg-hover data-[highlighted]:text-text-primary'
 
@@ -366,10 +486,12 @@ const actionsTriggerClass =
  * nothing, so the submenu does not spring open on the way to another row.
  *
  * `unavailable` greys it out instead, with the reason as a tooltip on hover and
- * on keyboard focus: it is set when the ⋯ has no entry to offer. Today Delete
- * is its only entry; once it holds others, it is unavailable only when none
- * of them is. It stays a focusable item rather than a disabled one, which the
- * arrow keys would skip, so the reason can be reached from the keyboard too.
+ * on keyboard focus: it is set when Delete is refused and Download is not on
+ * offer, so there is nothing to pick. Set as current is then
+ * never on offer either: Delete is refused for the last ready version left,
+ * and that one is the current version already. It stays
+ * a focusable item rather than a disabled one, which the arrow keys would
+ * skip, so the reason can be reached from the keyboard too.
  */
 function VersionActions({
   version, unavailable = null, children,
@@ -406,6 +528,28 @@ function VersionActions({
   return <ActionsSubmenu version={version}>{children}</ActionsSubmenu>
 }
 
+/**
+ * Delete in a ⋯ that is open for Download, when the server would refuse it:
+ * greyed, with the reason under it. Focusable like the greyed-out ⋯, so the
+ * reason is read out from the keyboard too, and picking it does nothing.
+ */
+function DeleteUnavailable({ reason }: { reason: string }) {
+  return (
+    <DropdownMenu.Item
+      aria-disabled="true"
+      data-unavailable=""
+      onSelect={(e) => e.preventDefault()}
+      className={cn(menuDangerItemClass, 'items-start opacity-50 cursor-not-allowed')}
+    >
+      <Trash2 className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+      <span className="flex flex-col max-w-[220px]">
+        Delete version
+        <span className="text-[11px] text-text-tertiary">{reason}</span>
+      </span>
+    </DropdownMenu.Item>
+  )
+}
+
 function ActionsSubmenu({ version, children }: { version: number; children: React.ReactNode }) {
   const [open, setOpen] = React.useState(false)
   return (
@@ -429,7 +573,7 @@ function ActionsSubmenu({ version, children }: { version: number; children: Reac
         <MoreHorizontal className="h-3.5 w-3.5" />
       </DropdownMenu.SubTrigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.SubContent sideOffset={4} className={menuContentClass}>
+        <DropdownMenu.SubContent sideOffset={4} className={cn(menuContentClass, hiddenUnderFilesClass)}>
           {children}
         </DropdownMenu.SubContent>
       </DropdownMenu.Portal>
@@ -442,18 +586,27 @@ function deleteDescription(target: AssetVersion | null, sorted: AssetVersion[]):
   const base = target.processing_status === 'failed'
     ? `This moves v${target.version_number} to the trash, with its comments and approvals. A version that failed can be restored only while its upload is still in storage; if it is not, this cannot be undone. Its number is not used again.`
     : `This moves v${target.version_number} to the trash, with its comments and approvals. It stays in this list, where you can restore it, until it is removed for good, at the end of the retention period or earlier by an admin. Its number is not used again.`
-  // Share links that show the latest follow the newest *ready* version, so they
-  // move only when the target is that version and another ready one is left.
-  // The app's latest also counts a processing version (`_display_version`), so
-  // the two only move together when nothing newer than the next ready one plays.
+  // Share links that show the latest follow the version set as current while
+  // it is live, else the newest *ready* one: the one the server marks
+  // `is_current`. The app's latest also counts a processing version
+  // (`_display_version`), except that a version set as current wins there too.
+  // Deleting the version set as current ends the setting, so what follows is
+  // the default on both.
   const newestFirst = [...sorted].reverse()
   const isReady = (v: AssetVersion) => v.processing_status === 'ready'
   const isShowable = (v: AssetVersion) => isReady(v) || v.processing_status === 'processing'
-  if (newestFirst.find(isReady)?.id !== target.id) return base
+  const pinned = versionSetAsCurrent(sorted)
+  const shared = pinned ?? newestFirst.find(isReady)
+  if (shared?.id !== target.id) return base
   const nextShared = newestFirst.find((v) => v.id !== target.id && isReady(v))
   if (!nextShared) return base
   const nextLatest = newestFirst.find((v) => v.id !== target.id && isShowable(v))
-  return nextLatest?.id === nextShared.id
-    ? `${base} v${nextShared.version_number} becomes the latest version, also on share links that show the latest.`
+  if (nextLatest?.id === nextShared.id) {
+    return `${base} v${nextShared.version_number} becomes the latest version, also on share links that show the latest.`
+  }
+  // A newer version is still processing. The app's latest is on it already,
+  // unless the target is set as current and holds the app's latest too.
+  return pinned && nextLatest
+    ? `${base} v${nextLatest.version_number} becomes the latest version, and share links that show the latest move to v${nextShared.version_number}.`
     : `${base} Share links that show the latest version move to v${nextShared.version_number}.`
 }

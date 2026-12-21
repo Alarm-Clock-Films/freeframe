@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -21,7 +21,8 @@ from ..models.asset import Asset, AssetVersion, MediaFile, ProcessingStatus
 from ..models.project import Project
 from ..models.user import User
 from . import storage as storage_service
-from .versions import UNVIEWABLE_STATUSES
+from .asset_locks import lock_assets
+from .versions import UNVIEWABLE_STATUSES, end_current_version
 from .activity_service import log_activity
 from .restore_rules import restore_asset_row, restore_version_row
 
@@ -187,8 +188,9 @@ def storage_asset_rows(db: Session, project_id: uuid.UUID) -> list[dict]:
     Two levels and no more: everything under a version (renditions, HLS
     segments, the poster) is machine output nobody picks off a list. A row's
     size is everything it costs, transcode output included, which is what gets
-    freed when it is deleted. `is_latest` marks the newest live version, which
-    cannot be deleted on its own; see `check_gate`.
+    freed when it is deleted. `is_latest` marks the version the file shows,
+    which cannot be deleted on its own: the one set as current, else the
+    newest (`shown_versions`, as `check_gate` reads it).
     """
     rows = (
         storage_service.live_media(
@@ -220,12 +222,14 @@ def storage_asset_rows(db: Session, project_id: uuid.UUID) -> list[dict]:
         })
 
     out = list(assets.values())
+    shown = latest_version_ids(db, [a["asset_id"] for a in out])
     for asset in out:
-        # Newest by version number, not by size: "latest" is which cut is
-        # current, and sorting by bytes would crown whichever transcoded largest.
+        # Newest first by version number, not by size, and "latest" is which
+        # cut is current: sorting by bytes would crown whichever transcoded
+        # largest.
         asset["versions"].sort(key=lambda v: v["version_number"], reverse=True)
-        if asset["versions"]:
-            asset["versions"][0]["is_latest"] = True
+        for v in asset["versions"]:
+            v["is_latest"] = v["version_id"] == shown.get(asset["asset_id"])
     out.sort(key=lambda r: r["total_bytes"], reverse=True)
     return out
 
@@ -324,36 +328,53 @@ def selection_bytes(db: Session, project_ids: list, asset_ids: list, version_ids
 
 
 def latest_version_ids(db: Session, asset_ids: list) -> dict:
-    """The newest *showable* live version of each of these assets, by number.
+    """The version each of these assets shows, by asset: see `shown_versions`."""
+    return {asset_id: version_id for asset_id, (version_id, _) in shown_versions(db, asset_ids).items()}
 
-    Same rule as `_display_version` in `routers/assets`: a `failed` or
-    `uploading` version is the newest by number but not the one anybody sees,
-    so with v1 ready, v2 ready and v3 failed the version this protects is v2.
-    Counting v3 let a hand-made request take v2 on its own and quietly demote
-    the file to v1, which is the whole harm the gate is about. Those two
-    statuses are also outside `committed_media`, so the tab never lists them
-    and the browser and the server read the same list.
+
+def shown_versions(db: Session, asset_ids: list) -> dict:
+    """The version each of these assets shows, and whether it is set as current.
+
+    Same rule as `_display_version` in `routers/assets`: the version an editor
+    set as current while it is live and showable, else the newest *showable*
+    live version by number. A `failed` or `uploading` version is the newest by
+    number but not the one anybody sees, so with v1 ready, v2 ready and v3
+    failed the version this protects is v2. Counting v3 let a hand-made
+    request take v2 on its own and quietly demote the file to v1, which is the
+    whole harm the gate is about; with v1 set as current, v1 is the one that
+    would go, and v2 can. Those two statuses are also outside
+    `committed_media`, so the tab never lists them and the browser and the
+    server read the same list.
+
+    The set version rides in the same query as a flag on its row, which sorts
+    above any number.
     """
     if not asset_ids:
         return {}
     rows = (
-        db.query(AssetVersion.asset_id, AssetVersion.id, AssetVersion.version_number)
+        db.query(
+            AssetVersion.asset_id, AssetVersion.id, AssetVersion.version_number,
+            func.coalesce(AssetVersion.id == Asset.current_version_id, False),
+        )
         .filter(
+            Asset.id == AssetVersion.asset_id,
             AssetVersion.asset_id.in_(asset_ids),
             AssetVersion.deleted_at.is_(None),
             AssetVersion.processing_status.notin_(UNVIEWABLE_STATUSES),
         )
         .all()
     )
-    newest: dict = {}
-    for asset_id, version_id, number in rows:
-        current = newest.get(asset_id)
-        if current is None or number > current[1]:
-            newest[asset_id] = (version_id, number)
+    shown: dict = {}
+    for asset_id, version_id, number, pinned in rows:
+        rank = (bool(pinned), number)
+        current = shown.get(asset_id)
+        if current is None or rank > current[1]:
+            shown[asset_id] = (version_id, rank)
     # `_display_version` falls back to the newest live row if none is viewable.
     # Such an asset still needs the whole-file gate, including its only failed
-    # or unfinished version.
-    fallback_ids = set(asset_ids) - newest.keys()
+    # or unfinished version. Nothing there can be set as current: only a ready
+    # version can.
+    fallback_ids = set(asset_ids) - shown.keys()
     if fallback_ids:
         fallback = (
             db.query(AssetVersion.asset_id, AssetVersion.id, AssetVersion.version_number)
@@ -361,10 +382,11 @@ def latest_version_ids(db: Session, asset_ids: list) -> dict:
             .all()
         )
         for asset_id, version_id, number in fallback:
-            current = newest.get(asset_id)
-            if current is None or number > current[1]:
-                newest[asset_id] = (version_id, number)
-    return {asset_id: version_id for asset_id, (version_id, _) in newest.items()}
+            rank = (False, number)
+            current = shown.get(asset_id)
+            if current is None or rank > current[1]:
+                shown[asset_id] = (version_id, rank)
+    return {asset_id: (version_id, rank[0]) for asset_id, (version_id, rank) in shown.items()}
 
 
 def _items(n: int) -> str:
@@ -395,8 +417,9 @@ def check_gate(db: Session, targets: dict, confirm_count: int, confirm_text: str
     2. The confirmed count matches the resolved count. The part the UI cannot be
        trusted with: without it a hand-made request deletes a different number
        of things than the dialog named.
-    3. No asset's newest live version is taken alone, which would silently
-       demote the asset to an older cut while reporting a tidy reclaim. Decided
+    3. No asset's shown version (the newest live one, or the one set as
+       current) is taken alone, which would silently move the asset to another
+       cut while reporting a tidy reclaim. Decided
        under the assets' row locks, which the caller's commit releases.
     4. Past a threshold the phrase was typed, enforced here and not only in the
        dialog, because a gate living in the browser is a suggestion.
@@ -415,37 +438,52 @@ def check_gate(db: Session, targets: dict, confirm_count: int, confirm_text: str
             "Reload the list and select again.",
         )
 
+    chosen_assets = {a["id"] for a in targets["assets"]}
+    # The lock an editor's delete or restore of a version takes
+    # (`_lock_live_asset`), so the two take turns on an asset and neither can
+    # take the version the other leaves. Taken before the version's own row,
+    # as there; the log entry naming the asset used to come after it, which
+    # could deadlock. Whole assets in the selection are in it too, all in id
+    # order, also when no version is selected: the delete alone takes them in
+    # the order its plan meets them, which deadlocks with another admin delete
+    # and with the stuck-processing sweep. See `services/asset_locks`.
+    locked = chosen_assets | {v["asset_id"] for v in versions}
+    if locked:
+        lock_assets(db, Asset.id.in_(locked))
+
     if versions:
-        chosen_assets = {a["id"] for a in targets["assets"]}
         chosen_projects = {p["id"] for p in targets["projects"]}
         at_risk = [
             v for v in versions
             if v["asset_id"] not in chosen_assets and v["project_id"] not in chosen_projects
         ]
-        # The lock an editor's delete or restore of a version takes
-        # (`_lock_live_asset`), so the two take turns on an asset and neither can
-        # take the version the other leaves. Taken before the version's own row,
-        # as there; the log entry naming the asset used to come after it, which
-        # could deadlock. Whole assets in the selection are in it too, all in one
-        # order, so two admin deletes cannot wait on each other. `key_share`
-        # leaves comments alone.
-        db.query(Asset.id).filter(
-            Asset.id.in_(chosen_assets | {v["asset_id"] for v in versions})
-        ).order_by(Asset.id).with_for_update(key_share=True).all()
         # An editor may have deleted one of them while this waited.
         still_live = db.query(AssetVersion.id).filter(
             AssetVersion.id.in_([v["id"] for v in versions]), AssetVersion.deleted_at.is_(None),
         ).count()
         if still_live != len(versions):
             raise _no_longer_exist(len(versions) - still_live)
-        newest = latest_version_ids(db, [v["asset_id"] for v in at_risk])
-        blocked = [v for v in at_risk if newest.get(v["asset_id"]) == v["id"]]
+        shown = shown_versions(db, [v["asset_id"] for v in at_risk])
+        blocked = [v for v in at_risk if shown.get(v["asset_id"], (None,))[0] == v["id"]]
         if blocked:
-            names = ", ".join(sorted({v["asset_name"] for v in blocked}))
+            def names(pinned: bool) -> str:
+                return ", ".join(sorted(
+                    {v["asset_name"] for v in blocked if shown[v["asset_id"]][1] is pinned}
+                ))
+            if not names(True):
+                raise DeleteGate(
+                    409,
+                    f"On this Storage page, the newest version of {names(False)} can only be deleted with the whole "
+                    "file. Select the file itself, or pick an older version.",
+                )
+            which = " and ".join(part for part in (
+                names(False) and f"the newest version of {names(False)}",
+                f"the version of {names(True)} set as current",
+            ) if part)
             raise DeleteGate(
                 409,
-                f"On this Storage page, the newest version of {names} can only be deleted with the whole "
-                "file. Select the file itself, or pick an older version.",
+                f"On this Storage page, {which} can only be deleted with the whole file. "
+                "Select the file itself, or pick another version.",
             )
 
     if needs_typed_confirmation(len(targets["projects"]), targets["bytes"]):
@@ -472,6 +510,10 @@ def bulk_soft_delete(db: Session, targets: dict, actor: User) -> dict:
             db.query(model).filter(
                 model.id.in_(ids), model.deleted_at.is_(None)
             ).update({"deleted_at": now}, synchronize_session="fetch")
+    # A version deleted here ends its asset's current-version setting, as the
+    # editor's delete does, so no restore brings it back. Also when the file
+    # or project is ticked with it, where `check_gate` let it through.
+    end_current_version(db, {v["asset_id"] for v in targets.get("versions", [])}, version_ids)
 
     days = retention_days()
     payload = {
@@ -725,11 +767,13 @@ def restore(
 
     # Which ids this call really restores, settled before the update rather than
     # read back afterwards: afterwards a project that was never deleted looks
-    # exactly like one this call brought back.
+    # exactly like one this call brought back. Locked here, in id order, as
+    # *Empty trash* takes them: the UPDATE alone takes them in its plan's order,
+    # and deadlocks with it. See `services/asset_locks`.
     restored_project_ids = [
         pid for (pid,) in db.query(Project.id).filter(
             Project.id.in_(project_ids), Project.deleted_at.isnot(None),
-        ).all()
+        ).order_by(Project.id).with_for_update(key_share=True).all()
     ] if project_ids else []
 
     restored_projects = 0
@@ -738,6 +782,18 @@ def restore(
             Project.id.in_(restored_project_ids),
         ).update({"deleted_at": None}, synchronize_session="fetch")
         db.flush()
+
+    # Each asset is written on its own below, in the order the request named
+    # them, so take them all in id order first. Not one in a trashed project:
+    # that one is refused below and left alone, and *Empty trash* reaches it
+    # in that project's cascade, after its own roots, so locking it here
+    # closes a cycle with the purge. The projects restored above are live by
+    # now, as this transaction sees them. See `services/asset_locks`.
+    if asset_ids:
+        lock_assets(
+            db, Asset.id.in_(asset_ids), Asset.deleted_at.isnot(None),
+            Asset.project_id.in_(select(Project.id).where(Project.deleted_at.is_(None))),
+        )
 
     blocked: list = []
 
@@ -779,6 +835,19 @@ def restore(
         ("project_deleted_at",),
         restore_asset_row,
     )
+    # The versions likewise, after the assets as everywhere: written one by one
+    # in the request's order, while *Empty trash* takes them in id order. Only
+    # those whose asset and project are live as this transaction sees them,
+    # the assets restored above included; the others are refused, and *Empty
+    # trash* may reach them in a cascade. The versions' rows alone (`of`): the
+    # assets were taken above, in their own order.
+    if version_ids:
+        db.query(AssetVersion.id).join(Asset, AssetVersion.asset_id == Asset.id).join(
+            Project, Asset.project_id == Project.id,
+        ).filter(
+            AssetVersion.id.in_(version_ids), AssetVersion.deleted_at.isnot(None),
+            Asset.deleted_at.is_(None), Project.deleted_at.is_(None),
+        ).order_by(AssetVersion.id).with_for_update(key_share=True, of=AssetVersion).all()
     restored_versions, restored_version_ids = restore_children(
         version_ids,
         lambda vid: (
@@ -877,17 +946,16 @@ def _still_being_written(db: Session, project_ids: list, asset_ids: list, versio
     An upload without its own deletion stamp may still be transferring under
     a trashed parent. Keep it while its activity is inside the reaper window.
     Explicitly discarded uploads can go. A processing version without its own
-    stamp is always in flight: deleting an asset or a project stamps only the
-    parent, and the stuck-processing requeue sweep keeps redispatching such a
-    version under it. That refusal ends only when the job reaches `ready` or
-    `failed`, or when the retention collector takes the parent. A job that never
-    finishes (a hung or poison file) therefore keeps Empty trash and that row
-    refused until the collector runs, which it never does at
-    `SOFT_DELETE_RETENTION_DAYS=0`. A version stamped itself is skipped by that
-    sweep and goes once its last upload activity is older than the requeue
-    window; that age is not refreshed by a job already re-sent before the stamp,
-    so it does not prove no job is running. A disabled sweep provides no age at
-    which work is known to be abandoned.
+    stamp is in flight while its job runs: deleting an asset or a project stamps
+    only the parent. The stuck-processing requeue sweep does not re-send such a
+    version; it marks it `failed` once no attempt has started on it for
+    `STUCK_PROCESSING_TIMEOUT_HOURS`, which ends the refusal. Until then, or
+    with that sweep disabled, the refusal ends only when the job reaches `ready`
+    or `failed`, or when the retention collector takes the parent. A version
+    stamped itself is skipped by that sweep and goes once its last activity is
+    older than the requeue window; every transcode attempt refreshes that age
+    when it starts, and the window clears the transcoder's 4-hour ceiling. A
+    disabled sweep provides no age at which work is known to be abandoned.
     """
     if not project_ids and not asset_ids and not version_ids:
         return []
@@ -921,7 +989,8 @@ def _still_being_written(db: Session, project_ids: list, asset_ids: list, versio
             hours = settings.stuck_processing_timeout_hours
             setting = "STUCK_PROCESSING_TIMEOUT_HOURS"
             if version.deleted_at is None:
-                # Under a trashed parent the requeue sweep still redispatches it.
+                # Under a trashed parent the requeue sweep no longer re-sends
+                # it, but marks it failed once it is past the sweep's cutoff.
                 in_flight.add(_InFlight(label, uploading, setting if hours <= 0 else None))
                 continue
         activity = version.last_activity_at or version.created_at
@@ -1105,7 +1174,10 @@ def purge_from_trash(db: Session, targets: dict, actor: User) -> dict:
     )
     cascading: dict = {key: [] for key, _, _ in levels}
     for key, model, _cascade in levels:
-        for root in targets[key]:
+        # In id order, whatever order they were resolved in (a seq scan's):
+        # a restore of the same trashed assets takes them in id order, and
+        # two lockers in different orders deadlock. See `services/asset_locks`.
+        for root in sorted(targets[key], key=lambda r: r["id"]):
             if cleanup_tasks._lock_if_still_purgeable(db, model, root["id"], now) is None:
                 continue
             cascading[key].append(root)

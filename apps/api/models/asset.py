@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from enum import Enum as PyEnum
 from typing import Optional
-from sqlalchemy import String, Text, Enum, DateTime, ForeignKey, Integer, BigInteger, Float, func, UniqueConstraint, Index
+from sqlalchemy import String, Text, Enum, DateTime, ForeignKey, Integer, BigInteger, Float, func, UniqueConstraint, Index, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 try:
@@ -15,6 +15,10 @@ class AssetType(str, PyEnum):
     image_carousel = "image_carousel"
     audio = "audio"
     video = "video"
+    # Anything that is not media: an archive, a document, a project file. It is
+    # stored and downloaded as it was uploaded. Nothing transcodes it, so it
+    # has no stream, no thumbnail and no processed output.
+    file = "file"
 
 class AssetStatus(str, PyEnum):
     draft = "draft"
@@ -52,9 +56,29 @@ class Asset(Base):
     # or a share URL names one cut for the life of the asset. Only
     # `services.versions.next_version_number` writes it.
     last_version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # The version an editor set as current (PUT /assets/{id}/current-version),
+    # or NULL for the default: the newest one. Everything that resolves "the
+    # latest version" goes through `services.versions.current_version`, which
+    # reads this. Only ever a version of this asset that was ready when set.
+    # Cleared when that version is deleted, and when a newer version becomes
+    # ready, so a new upload takes over (`services.versions.newer_version_ready`).
+    # `use_alter`: the two tables point at each other.
+    current_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("asset_versions.id", ondelete="SET NULL", use_alter=True,
+                   name="fk_assets_current_version_id"),
+        nullable=True,
+    )
 
     __table_args__ = (
         Index("ix_assets_project_folder_deleted", "project_id", "folder_id", "deleted_at"),
+        # Every hard delete of a version makes Postgres look for assets naming
+        # it (`ON DELETE SET NULL`), and the purge deletes them one at a time.
+        # Partial: almost every asset has no version set.
+        Index(
+            "ix_assets_current_version_id", "current_version_id",
+            postgresql_where=text("current_version_id IS NOT NULL"),
+        ),
     )
 
 class AssetVersion(Base):
@@ -92,6 +116,8 @@ class FileType(str, PyEnum):
     image = "image"
     audio = "audio"
     video = "video"
+    # The one file of an `AssetType.file` asset. See there.
+    file = "file"
 
 class MediaFile(Base):
     """The one file a version is made of.
@@ -126,6 +152,12 @@ class MediaFile(Base):
     # the raw master", never as "this version has no download".
     s3_key_download: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
     s3_key_thumbnail: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
+    # A thumbnail someone chose for this version (#703): a frame of the
+    # original or an uploaded image. Kept beside the generated one rather than
+    # over it, so "Reset to automatic" is instant and reprocessing the version,
+    # which rewrites `s3_key_thumbnail`, leaves the choice alone. Read the one
+    # to show through `thumbnail_key`, never this column or the generated one.
+    s3_key_thumbnail_custom: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
     # Bytes of everything the transcode produced for this version: the HLS
     # renditions under `s3_key_processed`, the single-file MP4/MP3/WebP, the
     # poster thumbnail and the audio waveform. Measured once, by listing the
@@ -143,6 +175,19 @@ class MediaFile(Base):
     fps: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     sequence_order: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    @property
+    def thumbnail_key(self) -> Optional[str]:
+        """The thumbnail to show: the one someone chose, else the generated one.
+
+        For audio, `s3_key_thumbnail` holds the waveform JSON and nothing sets a
+        chosen thumbnail, so this is the waveform there, as before.
+        """
+        return self.s3_key_thumbnail_custom or self.s3_key_thumbnail
+
+    @property
+    def has_custom_thumbnail(self) -> bool:
+        return bool(self.s3_key_thumbnail_custom)
 
 class CarouselItem(Base):
     __tablename__ = "carousel_items"

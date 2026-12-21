@@ -6,30 +6,15 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-log = logging.getLogger(__name__)
+from .input_policy import upload_input_args
 
-# Demuxers FFmpeg may pick for an uploaded image or audio file. FFmpeg chooses
-# one from the file's contents, not from the type the uploader declared, and
-# some demuxers treat the file as a list of other files to open: an upload
-# declared as a PNG but holding a concat script had FFmpeg open whatever the
-# script named. These lists hold only the single-file formats behind
-# ALLOWED_MIME_TYPES (apps/api/schemas/upload.py); `mov` covers HEIC and M4A.
-# A name is what `ffprobe -show_entries format=format_name` prints.
-IMAGE_DEMUXERS = ("image2", "jpeg_pipe", "mjpeg", "png_pipe", "apng", "webp_pipe", "tiff_pipe", "gif", "mov")
-AUDIO_DEMUXERS = ("mp3", "aac", "ogg", "wav", "w64", "aiff", "flac", "mov")
+log = logging.getLogger(__name__)
 
 # Without a limit, a file built to decode forever held a worker slot for good.
 # An image is one frame; audio is normalized far faster than it plays, so the
 # audio limit only ends a run that is going nowhere.
 IMAGE_TIMEOUT_SECONDS = 300
 AUDIO_TIMEOUT_SECONDS = 2 * 60 * 60
-
-
-def local_input_args(demuxers: tuple[str, ...]) -> list[str]:
-    """Options to put before `-i <local file>` (or an ffprobe input) when the
-    file is an untrusted upload: only these demuxers, and no protocol but
-    `file`, so nothing the file names can be fetched over the network."""
-    return ["-protocol_whitelist", "file", "-format_whitelist", ",".join(demuxers)]
 
 
 def _extra_args(content_type: str, storage_class: str | None) -> dict:
@@ -54,10 +39,7 @@ def process_image(
         # Convert to WebP
         webp_path = os.path.join(work_dir, "processed.webp")
         subprocess.run(
-            [
-                "ffmpeg", "-y", *local_input_args(IMAGE_DEMUXERS), "-i", tmp_input,
-                "-c:v", "libwebp", "-quality", "85", webp_path,
-            ],
+            ["ffmpeg", "-y", *upload_input_args(local=True), "-i", tmp_input, "-c:v", "libwebp", "-quality", "85", webp_path],
             check=True, capture_output=True, timeout=IMAGE_TIMEOUT_SECONDS,
         )
         webp_key = f"{output_prefix}/processed.webp"
@@ -68,7 +50,7 @@ def process_image(
         thumb_path = os.path.join(work_dir, "thumbnail.jpg")
         subprocess.run(
             [
-                "ffmpeg", "-y", *local_input_args(IMAGE_DEMUXERS), "-i", tmp_input,
+                "ffmpeg", "-y", *upload_input_args(local=True), "-i", tmp_input,
                 "-vf", "scale='min(400,iw)':'min(400,ih)':force_original_aspect_ratio=decrease",
                 # One frame: a GIF has many, and FFmpeg refuses to write more
                 # than one to a single JPEG, which failed every GIF upload.
@@ -104,10 +86,7 @@ def process_audio(
         duration_seconds = None
         try:
             probe = subprocess.run(
-                [
-                    "ffprobe", "-v", "error", *local_input_args(AUDIO_DEMUXERS),
-                    "-print_format", "json", "-show_format", tmp_input,
-                ],
+                ["ffprobe", "-v", "error", "-print_format", "json", *upload_input_args(local=True), "-show_format", tmp_input],
                 check=True, capture_output=True, text=True, timeout=120,
             )
             duration_seconds = float(json.loads(probe.stdout).get("format", {}).get("duration") or 0) or None
@@ -119,7 +98,7 @@ def process_audio(
         mp3_path = os.path.join(work_dir, "processed.mp3")
         subprocess.run(
             [
-                "ffmpeg", "-y", *local_input_args(AUDIO_DEMUXERS), "-i", tmp_input,
+                "ffmpeg", "-y", *upload_input_args(local=True), "-i", tmp_input,
                 "-af", "loudnorm=I=-23:TP=-2:LRA=7",
                 "-codec:a", "libmp3lame", "-qscale:a", "2",
                 mp3_path,

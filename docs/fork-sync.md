@@ -23,8 +23,9 @@ Switched to following `stable` only: 2026-11-28. At that point the fork's `main`
 was upstream v1.22.2 (= `upstream/stable`) plus the fork's own commits, with none of
 upstream main's unreleased commits.
 
-Last done: 2026-12-05, v1.23.1 (branch `claude/nice-ride-xkdok0`).
-Before that: 2026-11-27, only the v1.22.2 release tag (the v1.22.1 and v1.22.2
+Last done: 2026-12-21, v1.24.1 (branch `claude/nice-babbage-v5nday`).
+Before that: 2026-12-05, v1.23.1 (branch `claude/nice-ride-xkdok0`);
+2026-11-27, only the v1.22.2 release tag (the v1.22.1 and v1.22.2
 security fixes), not upstream main (branch `claude/pensive-meitner-9gbole`);
 2026-10-31, v1.22.0 (branch `claude/nice-tesla-vebkla`);
 2026-10-25, v1.21.0 (PR Alarm-Clock-Films/freeframe#17).
@@ -80,6 +81,12 @@ Known hotspots and how they were settled:
 | `pyproject.toml` | The Vercel dependency list must match `apps/api/requirements.txt` pin for pin (gunicorn included); copy upstream's bumps across. |
 | `apps/api/tasks/worker.py` | Import every module in `celery_app`'s `include=` list, or the Vercel subscriber never registers its tasks. |
 | Any web component | Upstream's layout, with the fork's readable accent text: on `bg-accent`, use `text-accent-fg` / `text-accent-fg-inverse` / `text-accent-fg-primary` instead of `text-white` / `text-text-inverse`. |
+| Accent text (`lib/accent.ts`, `tailwind.config.ts`, `globals.css`) | Upstream added its own `--accent-foreground` / `text-accent-foreground` in v1.24.0. The fork keeps one system, its WCAG-contrast `--accent-fg`: leave `--accent-foreground` out of `accentVars`, `ACCENT_VAR_NAMES` and `globals.css`, define no `accent.foreground` colour, and turn every `text-accent-foreground` into `text-accent-fg`, upstream's tests included. |
+| `packages/transcoder/*` input guards | Upstream's `input_policy.upload_input_args` (format and protocol whitelists) replaced the fork's `input_protocol_whitelist_args` and `local_input_args` in v1.24.1. Take upstream's call sites; keep the fork's image/audio timeouts and the GIF thumbnail's `-frames:v 1` in `image_processor.py`. |
+| `apps/api/routers/upload.py`, `assets.py` (raw key) | The raw key's extension comes from `schemas/upload.raw_object_extension`: `safe_raw_extension` for media, the file's own letters-and-digits extension for a non-media file (v1.24.0), which never reaches FFmpeg. Never upstream's bare `os.path.splitext`. |
+| `apps/api/routers/share.py` | The fork's bulk listing helpers (`_latest_ready_versions`, `_share_asset_items`, `_share_subfolder_items`) carry upstream's per-asset changes: a version set as current (v1.24.0) wins, thumbnails come from `MediaFile.thumbnail_key`, cards carry `file_extension`. Signed through `display_url(s)`. |
+| `apps/api/database.py` | Keep the fork's `_engine_options()`. `DB_POOL_PRE_PING` defaults to `true` since upstream pre-pings every connection (v1.24.0). |
+| `apps/api/routers/comments.py` | Upstream imports `settings` inside functions; the fork uses it at module level, so keep `from ..config import settings` at the top. |
 | A file upstream deleted that the fork edited | Accept the delete and carry the fork's edit to wherever upstream moved that code. |
 
 For a file the fork changed only in small ways (colour classes, say), the

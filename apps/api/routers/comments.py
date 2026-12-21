@@ -36,6 +36,7 @@ from ..models.comment import (
 )
 from ..models.activity import Mention, Notification, NotificationType, ActivityLog, ActivityAction
 from ..models.user import User, GuestUser
+from packages.transcoder.input_policy import upload_input_args
 from ..models.share import ShareLink, ShareLinkActivity, ShareActivityAction, SharePermission
 from ..schemas.comment import (
     AnnotationResponse,
@@ -55,6 +56,7 @@ from ..services import s3_service
 from ..services import comment_export
 from ..services.branding_service import DEFAULT_ORG_NAME
 from ..services.guests import resolve_guest
+from ..services.versions import current_version
 from ..services.permissions import (
     require_asset_access, can_access_asset, can_access_asset_audited,
     validate_share_link_with_session, validate_asset_in_share,
@@ -100,6 +102,7 @@ def _probe_source_timecode(media_file: Optional[MediaFile], spec) -> Optional[st
                 "ffprobe",
                 "-v",
                 "error",
+                *upload_input_args(),
                 "-show_entries",
                 "stream=codec_type:stream_tags=timecode:format_tags=timecode",
                 "-of",
@@ -220,7 +223,8 @@ def _comment_is_listed(db: Session, comment: Comment) -> bool:
     parent takes its whole thread with it), and the thread begins on a version
     that is not deleted. For a reader outside the listing that quotes a comment
     by id, such as a notification's preview, so it never quotes one the
-    listing has stopped showing.
+    listing has stopped showing. Mentioned (`/me/assets`) applies the same rule
+    to every mention in one query; change the two together.
     """
     if comment.deleted_at is not None:
         return False
@@ -1009,30 +1013,6 @@ def list_reactions(
     return _build_reaction_responses(reactions_raw, current_user.id)
 
 
-# ── Deep link ──────────────────────────────────────────────────────────────────
-
-@router.get("/assets/{asset_id}/comments/{comment_id}/link")
-def comment_deep_link(
-    asset_id: uuid.UUID,
-    comment_id: uuid.UUID,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    asset = _get_asset(db, asset_id)
-    require_asset_access(db, asset, current_user)
-    # Verify comment belongs to this asset
-    comment = db.query(Comment).filter(
-        Comment.id == comment_id,
-        Comment.asset_id == asset_id,
-        Comment.deleted_at.is_(None),
-    ).first()
-    if not comment:
-        raise HTTPException(status_code=404, detail="Comment not found")
-
-    url = f"{settings.frontend_url}/assets/{asset_id}?comment={comment_id}"
-    return {"url": url}
-
-
 def _no_markers_reason(rows: list, include_resolved: bool) -> str:
     """Why a marker export has nothing to place on a timeline.
 
@@ -1087,11 +1067,7 @@ def export_comments(
             AssetVersion.deleted_at.is_(None),
         ).first()
     else:
-        version = db.query(AssetVersion).filter(
-            AssetVersion.asset_id == asset.id,
-            AssetVersion.processing_status == ProcessingStatus.ready,
-            AssetVersion.deleted_at.is_(None),
-        ).order_by(AssetVersion.version_number.desc()).first()
+        version = current_version(db, asset.id, AssetVersion.processing_status == ProcessingStatus.ready)
     if not version:
         raise HTTPException(status_code=404, detail="Version not found")
 
@@ -1152,27 +1128,34 @@ def export_comments(
                     drop_frame=spec.drop_frame and probed_start_tc[-3] == ";",
                 )
 
-    # The asset filter is not redundant: a row filed under another asset with this
-    # version's id (written before guest comments validated version_id) must not
-    # be exported as one of this version's comments.
-    #
-    # Nor is a reply under a deleted comment: the listing hangs a reply under its
-    # parent, so deleting a comment takes everything below it out of the list,
-    # and the export leaves out the same subtree. One recursive query down from
-    # this asset's deleted comments; UNION, so a cycle in bad data ends.
-    under_deleted = (
+    # A version's comments are the threads that begin on it, picked as the
+    # listing picks them: by the root's version, with every reply below it by
+    # `parent_id`, to any depth (the listing stops at COMMENT_TREE_MAX_DEPTH),
+    # whatever version the reply carries (rows from before replies took their
+    # parent's version can differ). One recursive query down from the
+    # roots, through live comments on this asset only: a deleted comment takes
+    # its subtree with it, and a row filed under another asset (written before
+    # guest comments validated version_id and parent_id) is not this version's.
+    # UNION, so a cycle in bad data ends.
+    threads = (
         select(Comment.id)
-        .where(Comment.asset_id == asset.id, Comment.deleted_at.isnot(None))
-        .cte("under_deleted", recursive=True)
+        .where(
+            Comment.asset_id == asset.id,
+            Comment.version_id == version.id,
+            Comment.parent_id.is_(None),
+            Comment.deleted_at.is_(None),
+        )
+        .cte("export_threads", recursive=True)
     )
-    under_deleted = under_deleted.union(
-        select(Comment.id).where(Comment.parent_id == under_deleted.c.id)
+    threads = threads.union(
+        select(Comment.id).where(
+            Comment.parent_id == threads.c.id,
+            Comment.asset_id == asset.id,
+            Comment.deleted_at.is_(None),
+        )
     )
     comments = db.query(Comment).filter(
-        Comment.asset_id == asset.id,
-        Comment.version_id == version.id,
-        Comment.deleted_at.is_(None),
-        Comment.id.notin_(select(under_deleted.c.id)),
+        Comment.id.in_(select(threads.c.id)),
     ).order_by(Comment.created_at.asc()).all()
 
     user_ids = {c.author_id for c in comments if c.author_id}
@@ -1276,14 +1259,11 @@ def list_share_comments(
     validate_asset_in_share(db, link, asset)
     asset_id = asset.id
 
-    # The folder/grid preview has no version switcher, so it scopes to the latest ready version.
+    # The folder/grid preview has no version switcher, so it scopes to the current
+    # ready version: the one set as current, else the newest.
     if latest_only and not version_id:
         from ..models.asset import AssetVersion, ProcessingStatus
-        latest = db.query(AssetVersion).filter(
-            AssetVersion.asset_id == asset_id,
-            AssetVersion.deleted_at.is_(None),
-            AssetVersion.processing_status == ProcessingStatus.ready,
-        ).order_by(AssetVersion.version_number.desc()).first()
+        latest = current_version(db, asset_id, AssetVersion.processing_status == ProcessingStatus.ready)
         version_id = latest.id if latest else version_id
 
     # Get top-level comments — reuse same format as authenticated endpoint. Internal-visibility
@@ -1379,9 +1359,9 @@ def guest_comment(
 
     version_id = body.version_id
     # A supplied version has to belong to the asset the link resolved, not merely
-    # exist. Without the check the id was written straight through, and the export
-    # selects a version's comments by version_id, so a comment filed here could
-    # surface in another asset's export.
+    # exist. Without the check the id was written straight through, filing the
+    # comment under another asset's version, where neither asset's listing or
+    # export shows it.
     if version_id:
         owned = db.query(AssetVersion).filter(
             AssetVersion.id == version_id, AssetVersion.asset_id == asset.id,
@@ -1390,15 +1370,11 @@ def guest_comment(
         if not owned:
             raise HTTPException(status_code=400, detail="version_id does not belong to this asset")
 
-    # Resolve version_id: the parent's for a reply, else provided, else the latest ready version
+    # Resolve version_id: the parent's for a reply, else provided, else the current ready version
     if parent:
         version_id = parent.version_id
     elif not version_id:
-        latest = db.query(AssetVersion).filter(
-            AssetVersion.asset_id == asset.id,
-            AssetVersion.deleted_at.is_(None),
-            AssetVersion.processing_status == ProcessingStatus.ready,
-        ).order_by(AssetVersion.version_number.desc()).first()
+        latest = current_version(db, asset.id, AssetVersion.processing_status == ProcessingStatus.ready)
         if latest:
             version_id = latest.id
         else:

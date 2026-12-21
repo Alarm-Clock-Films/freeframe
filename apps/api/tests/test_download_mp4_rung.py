@@ -188,6 +188,7 @@ def _video_asset(mock_db, download_key):
     media_file.s3_key_raw = "raw/p/a/v/original.mov"
     media_file.s3_key_download = download_key
     media_file.s3_key_thumbnail = None
+    media_file.thumbnail_key = None
     media_file.original_filename = "Hero Spot.mov"
 
     mock_db.first.side_effect = [asset, version, media_file]
@@ -284,6 +285,7 @@ def test_a_share_link_download_serves_the_mp4_rung_too(
     media_file.s3_key_raw = "raw/p/a/v/original.mov"
     media_file.s3_key_download = "processed/p/a/v/download.mp4"
     media_file.s3_key_thumbnail = None
+    media_file.thumbnail_key = None
     media_file.original_filename = "Hero Spot.mov"
     media_file.duration_seconds = 12.0
     mock_get_latest_media_file.return_value = media_file

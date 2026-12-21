@@ -138,6 +138,9 @@ export function ReviewProvider({
           deleted_at: null,
           stream_url: streamData?.url,
           thumbnail_url: streamData?.thumbnail_url,
+          // Only for a file that is not media: what its icon and size line read.
+          file_extension: streamData?.file_extension ?? null,
+          file_size: streamData?.file_size ?? null,
           latest_version: streamData?.version_id
             ? {
                 id: streamData.version_id,
@@ -171,8 +174,12 @@ export function ReviewProvider({
         const ready = (allVersions ?? [])
           .sort((a, b) => b.version_number - a.version_number)
           .filter((v) => v.processing_status === "ready");
+        // The version asked for in the URL, else the one the server marks as
+        // current (set as current by an editor, else the newest ready).
         const readyVersion =
-          ready.find((v) => v.id === initialVersionRef.current) ?? ready[0];
+          ready.find((v) => v.id === initialVersionRef.current) ??
+          ready.find((v) => v.is_current) ??
+          ready[0];
         if (readyVersion) {
           setCurrentVersion(readyVersion);
         } else if (data.latest_version) {
@@ -202,13 +209,18 @@ export function ReviewProvider({
             asset_id: assetId,
             version_number: v.version_number,
             processing_status: v.processing_status,
+            // Which one the link opens with, so the switcher can say so.
+            is_current: v.is_current,
             created_by: "",
             created_at: v.created_at,
             deleted_at: null,
             files: [],
           })) as AssetVersion[];
           setVersions(mapped);
-          if (mapped.length > 0) setCurrentVersion(mapped[0]);
+          // Open on the version the link streamed first: the current one, which
+          // is not the newest when an editor set an older one as current.
+          const first = mapped.find((v) => v.id === data.latest_version?.id) ?? mapped[0];
+          if (first) setCurrentVersion(first);
           else if (data.latest_version) setCurrentVersion(data.latest_version);
         } catch {
           if (data.latest_version) setCurrentVersion(data.latest_version);
@@ -306,7 +318,22 @@ export function ReviewProvider({
     )
       .then((r) => (r.ok ? r.json() : null))
       .then((streamData) => {
-        if (cancelled || !mountedRef.current || !streamData?.url) return;
+        if (cancelled || !mountedRef.current || !streamData) return;
+        if (streamData.asset_type === "file") {
+          // No stream to switch: only what the file view reads changes.
+          streamedVersionRef.current = currentVersionId;
+          setAsset((prev) =>
+            prev
+              ? ({
+                  ...prev,
+                  file_extension: streamData.file_extension ?? null,
+                  file_size: streamData.file_size ?? null,
+                } as AssetResponse)
+              : prev,
+          );
+          return;
+        }
+        if (!streamData.url) return;
         streamedVersionRef.current = currentVersionId;
         setAsset((prev) =>
           prev ? ({ ...prev, stream_url: streamData.url } as AssetResponse) : prev,

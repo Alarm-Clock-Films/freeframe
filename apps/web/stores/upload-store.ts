@@ -10,11 +10,12 @@ import { classifyInitiateError, type InitiateOutcome } from '@/lib/upload-initia
 import { currentSubject, watchSubject } from '@/lib/upload-owner'
 import { onSessionEnded } from '@/lib/auth'
 import { clientUploadConcurrency } from '@/lib/runtime-config'
+import { isMediaType, nonMediaMimeFor, uploadMimeFor } from '@/lib/upload-media-types'
 import {
   assertReadable, FileUnreadableError, FILE_READ_FAILED_MESSAGE,
 } from '@/lib/upload-readable'
 import { useUploadSpeedStore } from './upload-speed-store'
-import type { AssetResponse } from '@/types'
+import type { AssetResponse, AssetVersion } from '@/types'
 
 const CHUNK_SIZE = 10 * 1024 * 1024 // 10 MB
 const HISTORY_PAGE_SIZE = 20
@@ -185,7 +186,7 @@ function beatingInAnotherTab(fileId: string, now: number): boolean {
  * to and its heartbeat reaching the other tabs (spec goal 11). One key per
  * upload: `RESUME_CLAIM_PREFIX` followed by the version id. Not the row id: a
  * row this tab is sending and the history row another tab shows for the same
- * upload (`history-<asset id>`) are two ids for one multipart upload, and
+ * upload (`history-<asset id>-<uploader id>`) are two ids for one multipart upload, and
  * claims on two keys both stood, so both tabs sent into it.
  *
  * The check above reads the other tabs' heartbeats, and two tabs that Resume
@@ -1428,12 +1429,14 @@ export interface UploadFile {
   /**
    * True for a row rebuilt from `/me/assets` rather than started here.
    *
-   * These rows are the user's own assets now that the panel asks with
-   * `filter=owned`, but being an asset's creator is not proof of the `editor`
-   * role that renaming needs. That filter carries no membership term at all, so
-   * an asset comes back long after the role that created it was demoted or the
-   * membership removed, and the rename would answer 403. A row this session
-   * started is proof, because starting it required the same role.
+   * These rows are the user's own uploads now that the panel asks with
+   * `filter=uploaded`, but having uploaded a version is not proof of the
+   * `editor` role that renaming needs. That filter asks only that the user can
+   * still open the asset, which a reviewer can, and so can the asset's creator
+   * with no membership at all, so an upload comes back long after the role that
+   * sent it was demoted or the membership removed, and the rename would answer
+   * 403. A row this session started is proof, because starting it required the
+   * same role.
    */
   fromHistory?: boolean
   /** Why a rename that happened without the user watching was refused. The
@@ -1817,19 +1820,25 @@ function isProcessingRowOf(f: UploadFile, assetId: string, versionId: string | u
  * those apart, and it matters, because the caller's other branch marks the
  * upload failed and asks the backend to discard it.
  *
- * Keyed on the version id rather than the status alone. `GET /assets/{id}`
- * reports `_display_version`, which skips `uploading` and `failed`, so an asset
- * whose new version did not land answers with the PREVIOUS version sitting at
- * `ready` — which would read as success for an upload that never happened.
+ * Looked up by id in the asset's version list, not read off the asset.
+ * `GET /assets/{id}` reports one version, the one the asset shows: it skips
+ * `uploading` and `failed`, so an asset whose new version did not land answers
+ * with the PREVIOUS version sitting at `ready`, and with an older version set
+ * as current it answers with that one while the new upload is processing. The
+ * first read as success for an upload that never happened until the ids were
+ * compared; the second, with the ids compared, read as one that never landed,
+ * and the row went to Interrupted and then, on Resume, to Failed for good.
  */
 async function completedVersionStatus(
   assetId: string,
   versionId: string,
   ownerId: string | undefined,
 ): Promise<'processing' | 'complete' | null> {
-  const asset = await api.get<AssetResponse>(`/assets/${assetId}`, { pinSubject: ownerId }).catch(() => null)
-  if (!asset?.latest_version || asset.latest_version.id !== versionId) return null
-  const status = mapProcessingStatus(asset.latest_version.processing_status)
+  const versions = await api.get<AssetVersion[]>(`/assets/${assetId}/versions`, { pinSubject: ownerId })
+    .catch(() => null)
+  const version = versions?.find((v) => v.id === versionId)
+  if (!version) return null
+  const status = mapProcessingStatus(version.processing_status)
   return status === 'processing' || status === 'complete' ? status : null
 }
 
@@ -1932,16 +1941,20 @@ function mimeFromAssetType(assetType: string): string {
 
 function mergeHistoryAssets(existing: UploadFile[], assets: AssetResponse[]): UploadFile[] {
   // An asset is skipped only for a row that could stand in for its history
-  // row: one of the creator's own, or one with no owner yet, which a later
-  // check may give to the creator. Another account's row for it -- a version
-  // that account sent of an asset this one created -- is hidden from the
-  // creator, and must not hide the asset from the creator's history.
-  const standsIn = (a: AssetResponse) => existing.some((f) =>
-    f.assetId === a.id && (f.ownerId === undefined || f.ownerId === a.created_by))
+  // row: one of the uploader's own, or one with no owner yet, which a later
+  // check may give to the uploader. Another account's row for it -- a version
+  // that account sent of an asset this one uploaded to -- is hidden from the
+  // uploader, and must not hide the asset from the uploader's history.
+  const standsIn = (a: AssetResponse, v: AssetVersion) => existing.some((f) =>
+    f.assetId === a.id && (f.ownerId === undefined || f.ownerId === v.created_by))
   const newFiles: UploadFile[] = assets
-    .filter((a) => a.latest_version && !standsIn(a))
+    .filter((a) => a.uploaded_version && !standsIn(a, a.uploaded_version))
     .map((a) => {
-      const v = a.latest_version!
+      // The user's own upload of the asset, which is not always its latest
+      // version: a colleague may have sent one since. The row is that upload,
+      // with its file, its status and its time, which is also the time
+      // `filter=uploaded` pages by.
+      const v = a.uploaded_version!
       const file = v.files?.[0]
       // History is all a browser has for an upload started somewhere else, and
       // an `uploading` version there used to come back as Interrupted even
@@ -1951,7 +1964,12 @@ function mergeHistoryAssets(existing: UploadFile[], assets: AssetResponse[]): Up
         ? 'elsewhere' as const
         : mapProcessingStatus(v.processing_status)
       return {
-        id: `history-${a.id}`,
+        // Keyed on the uploader as well as the asset: every account that sent
+        // a version of the asset gets a history row for it, and this store
+        // keeps every account's rows, so an id on the asset alone was shared.
+        // Then a lookup by id found the other account's row, and one
+        // account's Resume or Remove acted on the other's row.
+        id: `history-${a.id}-${v.created_by}`,
         fileName: file?.original_filename ?? a.name,
         fileSize: file?.file_size_bytes ?? 0,
         fileType: file?.mime_type ?? mimeFromAssetType(a.asset_type),
@@ -1971,9 +1989,9 @@ function mergeHistoryAssets(existing: UploadFile[], assets: AssetResponse[]): Up
         ...(status === 'complete' ? { completedAt: new Date(v.last_activity_at ?? v.created_at).getTime() } : {}),
         elsewhereUntil: status === 'elsewhere' ? until : undefined,
         fromHistory: true,
-        // `/me/assets?filter=owned` lists the assets this account created, so
-        // the creator is the owner, and the row shows to them like any other.
-        ownerId: a.created_by,
+        // `/me/assets?filter=uploaded` lists what this account uploaded, so
+        // the uploader is the owner, and the row shows to them like any other.
+        ownerId: v.created_by,
       }
     })
   return [...existing, ...newFiles]
@@ -2668,6 +2686,8 @@ async function runNew(id: string, runner: Runner, runKey: string): Promise<void>
   let version_id: string | undefined
   let asset_id: string | undefined
   let completionAttempted = false
+  // The type the file is sent as, set before its initiate.
+  let sentMimeType = ''
 
   // Everything the run takes is taken inside the `try`, so the `finally` gives
   // it all back and ends the run whatever throws. Even the first heartbeat is a
@@ -2709,6 +2729,15 @@ async function runNew(id: string, runner: Runner, runKey: string): Promise<void>
       return
     }
 
+    // The type the drop planned: a file read out of a dropped folder has no
+    // browser type at all. A new version is not planned by a drop, so its
+    // type is worked out here the way a drop works it out: the media type its
+    // name stands for, else the browser's own, else "unknown". The server
+    // decides whether the asset takes it.
+    sentMimeType = target.kind === 'asset'
+      ? startRow?.fileType || file.type
+      : uploadMimeFor(file.name, file.type) ?? nonMediaMimeFor(file.type)
+
     let initRes: InitiateResponse
     try {
       initRes = target.kind === 'asset'
@@ -2717,9 +2746,7 @@ async function runNew(id: string, runner: Runner, runKey: string): Promise<void>
           asset_name: sentName,
           original_filename: file.name,
           file_size_bytes: file.size,
-          // The type the drop planned: a file read out of a dropped folder
-          // has no browser type at all.
-          mime_type: startRow?.fileType || file.type,
+          mime_type: sentMimeType,
           folder_id: target.folderId,
         }, asOwner)
         : await api.post<VersionInitiateResponse>(`/assets/${target.assetId}/versions`, {
@@ -2727,7 +2754,7 @@ async function runNew(id: string, runner: Runner, runKey: string): Promise<void>
           asset_name: sentName,
           original_filename: file.name,
           file_size_bytes: file.size,
-          mime_type: file.type,
+          mime_type: sentMimeType,
         }, asOwner)
     } catch (err) {
       onInitiateFailed(id, err)
@@ -2822,7 +2849,9 @@ async function runNew(id: string, runner: Runner, runKey: string): Promise<void>
 
     // Upload done — backend now processes (transcode/convert).
     // For non-processable types (or if SSE isn't wired), mark complete directly.
-    const isMedia = file.type.startsWith('video/') || file.type.startsWith('audio/') || file.type.startsWith('image/')
+    // Only media is transcoded. A file that is not media is ready the moment
+    // its upload completes, and no transcode event will ever come for it.
+    const isMedia = isMediaType(sentMimeType)
     patchRow(id, isMedia
       ? { progress: 100, status: 'processing', processingProgress: 0 }
       : { progress: 100, status: 'complete' })
@@ -3132,7 +3161,7 @@ async function runResume(id: string, runner: Runner, runKey: string): Promise<vo
       parts: held.length > 0 ? [] : parts,
     }, asOwner, controller.signal)
 
-    const isMedia = /^(video|audio|image)\//.test(info.mime_type)
+    const isMedia = isMediaType(info.mime_type)
     updateFile({
       progress: 100,
       status: isMedia ? 'processing' : 'complete',
@@ -3660,7 +3689,7 @@ const storeCreator: StateCreator<UploadStore, [['zustand/persist', unknown]]> = 
     set({ historyLoading: true })
     try {
       const assets = await api.get<AssetResponse[]>(
-        `/me/assets?filter=owned&skip=0&limit=${HISTORY_PAGE_SIZE}`,
+        `/me/assets?filter=uploaded&skip=0&limit=${HISTORY_PAGE_SIZE}`,
         { pinSubject: asked },
       )
       if (historyAnswerStale(asked, generation)) return
@@ -3690,7 +3719,7 @@ const storeCreator: StateCreator<UploadStore, [['zustand/persist', unknown]]> = 
     set({ historyLoading: true })
     try {
       const assets = await api.get<AssetResponse[]>(
-        `/me/assets?filter=owned&skip=${historySkip}&limit=${HISTORY_PAGE_SIZE}`,
+        `/me/assets?filter=uploaded&skip=${historySkip}&limit=${HISTORY_PAGE_SIZE}`,
         { pinSubject: asked },
       )
       if (historyAnswerStale(asked, generation)) return
@@ -3796,8 +3825,11 @@ const storeCreator: StateCreator<UploadStore, [['zustand/persist', unknown]]> = 
           // previous version sitting at `ready`. Without this the row is
           // rewritten to complete: Resume and Discard disappear, the user is
           // told the upload landed, and the parts sit in the bucket until the
-          // reaper. This is the guard `completedVersionStatus` carries for the
-          // same reason -- the second half of #273.
+          // reaper. `completedVersionStatus` looks its version up by id for the
+          // same reason -- the second half of #273. Here a version set as
+          // current can also answer for a processing upload; the row then
+          // waits, as it does for any other version, until that upload is
+          // ready and the setting ends.
           if (!f.versionId || asset.latest_version.id !== f.versionId) return f
           // An upload still running on another device reads as `uploading`
           // here, which maps to `interrupted` -- the same status the row
@@ -3974,8 +4006,8 @@ async function checkOwner(f: UploadFile, versionId: string, owner: string): Prom
 /**
  * An ownerless row that holds nothing anyone can resume leaves for good. A
  * history row is only taken out of state, never tombstoned: its id is keyed
- * on the asset, and the next history answer for that asset must still be
- * able to save it. This tab loaded the row, so its next write removes it from
+ * on the asset and its uploader, and the next history answer for that asset
+ * must still be able to save it. This tab loaded the row, so its next write removes it from
  * storage all the same (`heldIds`).
  */
 function letGo(f: UploadFile): void {

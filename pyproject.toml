@@ -13,7 +13,7 @@ version = "0.0.0"
 description = "FreeFrame API (Vercel build manifest)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi==0.163.2",
+    "fastapi==0.165.0",
     "starlette==1.10.0",
     "uvicorn[standard]==0.54.0",
     "gunicorn==26.2.0",
@@ -26,8 +26,8 @@ dependencies = [
     "cryptography==50.0.2",
     "bcrypt==4.3.0",
     "python-multipart==0.0.34",
-    "boto3==1.44.9",
-    "botocore==1.44.9",
+    "boto3==1.44.13",
+    "botocore==1.44.13",
     "celery[redis]==5.7.0",
     "redis==6.4.0",
     "httpx==0.28.1",
