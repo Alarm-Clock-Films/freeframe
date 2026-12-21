@@ -162,7 +162,7 @@ function PasswordGate({ onSubmit, error, loading }: PasswordGateProps) {
           ) : (
             <ThemedDefaultLogo
               variant="icon"
-              alt="FreeFrame"
+              alt={orgName}
               className="h-10 w-10"
             />
           )}

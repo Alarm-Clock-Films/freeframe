@@ -2,11 +2,13 @@
 
 import * as React from "react";
 import useSWR, { mutate } from "swr";
-import { Check, ChevronDown } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import { api } from "@/lib/api";
 import { bytesToGb, gbToBytes } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { StorageUsage } from "@/components/shared/storage-usage";
+import { SavedMark, useSavedFlash } from "@/components/settings/saved-flash";
+import { ShareLinkDefaultsSection } from "@/components/settings/share-link-defaults-section";
 import { useBrandingStore, type LoginMode } from "@/stores/branding-store";
 import type { InstanceSettings } from "@/types";
 
@@ -58,28 +60,6 @@ const MIN_PART_MB = 5;
 const MAX_PART_MB = 512;
 // What choosing Fixed starts from: the size every upload used before Automatic.
 const DEFAULT_FIXED_PART_BYTES = 10 * MB;
-
-/** A "Saved" flag that clears itself after 2s; a second save restarts the clock. */
-function useSavedFlash(): [boolean, () => void] {
-  const [saved, setSaved] = React.useState(false);
-  const timer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  React.useEffect(() => () => clearTimeout(timer.current), []);
-  const flash = React.useCallback(() => {
-    clearTimeout(timer.current);
-    setSaved(true);
-    timer.current = setTimeout(() => setSaved(false), 2000);
-  }, []);
-  return [saved, flash];
-}
-
-function SavedMark() {
-  return (
-    <span className="inline-flex items-center gap-1 text-xs text-status-success">
-      <Check className="h-3.5 w-3.5" />
-      Saved
-    </span>
-  );
-}
 
 function formatGb(bytes: number): string {
   return String(bytesToGb(bytes));
@@ -164,6 +144,29 @@ export function InstanceSettingsTab() {
       setOriginalsError(err instanceof Error ? err.message : "Failed to save");
     } finally {
       setPendingOriginals(null);
+    }
+  };
+
+  // Whether files that are not media may be uploaded. Off by default. The
+  // checkbox shows the value being saved while its PUT is in flight.
+  const [pendingNonMedia, setPendingNonMedia] = React.useState<boolean | null>(null);
+  const [nonMediaError, setNonMediaError] = React.useState("");
+  const [nonMediaSaved, flashNonMediaSaved] = useSavedFlash();
+  const allowNonMedia = pendingNonMedia ?? data?.allow_non_media_uploads === true;
+
+  const handleNonMediaChange = async (checked: boolean) => {
+    setPendingNonMedia(checked);
+    setNonMediaError("");
+    try {
+      const updated = await api.put<InstanceSettings>("/instance/settings", {
+        allow_non_media_uploads: checked,
+      });
+      mutate("/instance/settings", updated, { revalidate: false });
+      flashNonMediaSaved();
+    } catch (err: unknown) {
+      setNonMediaError(err instanceof Error ? err.message : "Failed to save");
+    } finally {
+      setPendingNonMedia(null);
     }
   };
 
@@ -534,6 +537,41 @@ export function InstanceSettingsTab() {
       </section>
 
       <section className="space-y-4">
+        <h3 className="text-sm font-semibold text-text-primary">File types</h3>
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between">
+            <label
+              htmlFor="allow-non-media-uploads"
+              className="flex cursor-pointer items-center gap-2 text-sm font-medium text-text-secondary"
+            >
+              {/* disabled while saving, so two quick changes can't land out of order */}
+              <input
+                id="allow-non-media-uploads"
+                type="checkbox"
+                checked={allowNonMedia}
+                onChange={(e) => handleNonMediaChange(e.target.checked)}
+                disabled={!data || pendingNonMedia !== null}
+                aria-describedby="allow-non-media-uploads-help"
+                className="h-4 w-4 cursor-pointer rounded border-border accent-accent focus:outline-none focus-visible:ring-1 focus-visible:ring-border-focus disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              Allow non-media file types
+            </label>
+            {nonMediaSaved && <SavedMark />}
+          </div>
+          {nonMediaError ? (
+            <p className="text-xs text-status-error">{nonMediaError}</p>
+          ) : (
+            <p id="allow-non-media-uploads-help" className="text-xs text-text-tertiary">
+              Lets people upload any file, such as a ZIP archive, a PDF or a project file. Only
+              images, audio and video are transcoded and get a preview. Every other file is stored
+              as uploaded, and people download it to open it. Files already uploaded stay when
+              this is turned off.
+            </p>
+          )}
+        </div>
+      </section>
+
+      <section className="space-y-4">
         <h3 className="text-sm font-semibold text-text-primary">Review streams</h3>
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between">
@@ -643,6 +681,8 @@ export function InstanceSettingsTab() {
           )}
         </div>
       </section>
+
+      <ShareLinkDefaultsSection />
 
       <section className="space-y-4">
         <h3 className="text-sm font-semibold text-text-primary">Sign-in</h3>

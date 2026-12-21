@@ -107,8 +107,9 @@ export function accentVars(color: string | null | undefined): Record<string, str
   }
 }
 
-/** Text colour for initials drawn on a user-chosen avatar colour: whichever of
- *  near-white and near-black reads better against it. */
+/** Text colour for initials drawn on a user-chosen avatar colour: near-black
+ *  when its perceived brightness is above 0.6, otherwise white. Text on the
+ *  accent itself uses accentForeground. */
 export function readableTextOn(color: string): string {
   const rgb = parseHex(color)
   if (!rgb) return '#ffffff'

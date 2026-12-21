@@ -750,7 +750,7 @@ All environment variables are documented in [`.env.example`](../.env.example). K
 | `GUEST_COMMENTS_PER_MINUTE` | Comments one address may post through share links per minute; `0` = no limit | `20` |
 | `API_WORKERS` | Gunicorn worker processes | `4` |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | Database connections each process keeps open, and how many more it opens under load. Keep (size + overflow) × processes under Postgres's `max_connections` | `5` / `10` |
-| `DB_POOL_PRE_PING` | Check each pooled connection before use, so requests survive a database restart; one extra round trip per request | `false` |
+| `DB_POOL_PRE_PING` | Check each pooled connection before use, so requests survive a database restart; one extra round trip per request | `true` |
 | `TRANSCODING_CONCURRENCY` | Parallel transcoding jobs | `2` |
 | `EMAIL_CONCURRENCY` | Parallel email jobs | `2` |
 | `WEBHOOK_CONCURRENCY` | Parallel webhook deliveries | `1` |
@@ -782,6 +782,8 @@ Upload part size is set in the app rather than the environment: **Settings → I
 Uploads wait in a queue. Files dropped or picked together start in the order they were added, with up to three files active at a time, and the earliest file gets the bandwidth first, so a lost connection leaves whole finished files rather than many half-sent ones. `UPLOAD_CONCURRENCY` is the one budget of upload parts those files share: it used to apply to each file on its own, so with several files uploading at once a tab now sends no more parts than the setting says, where it used to send that many per file. If you raised it to speed up a single large file, it still does. If storage is unreachable when a file's turn comes, the queue pauses (the Uploads panel says "Waiting for storage" or "Waiting for connection") and carries on by itself when it answers again.
 
 Who may download originals is also set in the app: **Settings → Instance → Instance settings → Downloads**. *Transcode only* (the default) gives share-link visitors, visitors to a public project and people an asset is shared with directly the transcode (a video's MP4, an audio file's MP3, an image's WebP), as earlier releases did; a video with no MP4 still downloads its original. *Original or transcode* lets them pick the original too. Project members can always pick the original one asset at a time. Bulk downloads (a selection on the project page, Download All on a share link) follow this setting for everyone: originals when it is on, transcodes when it is off. Camera masters can be many times the size of the transcode, so turning it on can raise storage egress considerably.
+
+Which files can be uploaded is set in the app too: **Settings → Instance → Instance settings → File types**. With *Allow non-media file types* off (the default), only images, audio and video upload, as in earlier releases. With it on, any file uploads. Only images, audio and video in the formats FreeFrame accepted before are transcoded; every other file is stored as uploaded and counts toward the storage limit at its full size, has no preview, and is downloaded to be opened. FreeFrame does not scan uploads, so turn this on only where you trust the people who can upload, and tell reviewers to treat a downloaded file as they would an email attachment. Media in a format FreeFrame does not transcode (an `.mts`, a `.3gp`, an MXF) is also such a file, and cannot later take a transcoded version: convert it before upload to review it in the player. Such a file is served only as a download, as `application/octet-stream`: every download link signs that content type and an attachment disposition, so it is never opened in the browser from storage. A version of such a file sends no webhook (see [Webhooks](#webhooks)). Turning the setting off stops new uploads of such files and keeps the ones already uploaded.
 
 ---
 
@@ -859,8 +861,46 @@ To go back to the CPU, leave `-f docker-compose.gpu.yml` out and run `up -d` aga
 
 1. Build the API image with `--build-arg ENABLE_HWACCEL=true` (see
    [Build from source](#build-from-source)).
-2. Pass `/dev/dri` through to the `worker` service.
+2. Pass `/dev/dri` through to the `worker` service, and give it the host's `render`
+   group. The image runs as a non-root user, which can open the device only as a
+   member of that group. Find the group's number on the host:
+
+   ```bash
+   getent group render     # e.g. render:x:992:
+   ```
+
+   and add it to the worker, in `docker-compose.prod.yml` or an override file:
+
+   ```yaml
+   worker:
+     devices:
+       - /dev/dri:/dev/dri
+     group_add:
+       - "992"   # the number getent printed
+   ```
+
 3. Set `TRANSCODER_PIPELINE` to `Intel`, or leave it as `Auto` to detect it.
+4. Check that the worker can open the device:
+
+   ```bash
+   docker compose --env-file .env.prod -f docker-compose.prod.yml \
+     exec worker vainfo --display drm --device /dev/dri/renderD128
+   ```
+
+   It should print `Intel iHD driver` and a list of `VAProfile...` entries. A
+   permission error means the `group_add` number does not match the host's
+   `render` group.
+
+The worker logs the backend it picked once, at its first transcode, for example
+`[transcoder] backend: vaapi (TRANSCODER_PIPELINE=Intel)`. When it cannot use the
+GPU it says why: `/dev/dri is missing`, or `ffmpeg has no hevc_vaapi encoder` for an
+image built without `ENABLE_HWACCEL=true`. A device the worker can see but not open
+(a missing `group_add`) still picks VAAPI; every job then logs that the hardware
+attempt failed and retries on the software pipeline.
+
+Measured on an Intel Core i3-13100 (UHD Graphics 730), with the default ladder and
+one transcode at a time, VAAPI processed three 2:15 clips (UHD H.264, UHD H.265 and
+HD H.264) about 3× faster than the CPU (#707).
 
 If you build the `2160p` rung, a GPU is worth it: a 4K encode takes about four times
 the CPU of a 1080p one. A master that is already H.264 8-bit 4:2:0 can skip the
@@ -881,7 +921,8 @@ watchable (`transcode_complete`) or its processing fails (`transcode_failed`), s
 a chat channel, job board or script does not have to poll the API. The URL is
 instance-level and set only here, never from the app. The `worker` queues the
 notice and the `webhook_worker` sends it. Only a container that sees `WEBHOOK_URL`
-queues anything, so recreate both after changing it.
+queues anything, so recreate both after changing it. A version of a file that
+is not media (see *File types* above) is never transcoded and sends no webhook.
 
 ```json
 {
@@ -1174,7 +1215,7 @@ SELECT pg_size_pretty(sum(mf.file_size_bytes))                   AS originals_co
  WHERE v.processing_status IN ('processing', 'ready');"
 ```
 
-`originals_counted_after_upgrade` is the figure the cap will be enforced against once the new API starts, and `added_by_the_trash` is how much of it is new. If that figure is close to your limit, raise the limit **before** you upgrade. Soft deletion alone does not make room: the figure stays where it is until the objects are reclaimed. The retention collector does that 30 days after the delete by default (`SOFT_DELETE_RETENTION_DAYS`), and never with `SOFT_DELETE_RETENTION_DAYS=0`, which switches the collector off. `POST /admin/purge` uses the same cutoff. After the upgrade, an administrator can reclaim trashed items at once from Settings → Instance → Storage → Trash with Delete permanently or Empty trash, whatever the retention setting. These actions refuse while a selected version is still uploading or being processed, judged by its status and last upload activity; wait for active work to finish before reclaiming it. A job that never finishes on a version inside a deleted file or project keeps the refusal, and Empty trash with it, until the retention collector takes that file or project, which never happens at `SOFT_DELETE_RETENTION_DAYS=0`. With `STALE_UPLOAD_TIMEOUT_HOURS` or `STUCK_PROCESSING_TIMEOUT_HOURS` at 0 or less, abandoned work is not reclaimed either, and the message names the setting.
+`originals_counted_after_upgrade` is the figure the cap will be enforced against once the new API starts, and `added_by_the_trash` is how much of it is new. If that figure is close to your limit, raise the limit **before** you upgrade. Soft deletion alone does not make room: the figure stays where it is until the objects are reclaimed. The retention collector does that 30 days after the delete by default (`SOFT_DELETE_RETENTION_DAYS`), and never with `SOFT_DELETE_RETENTION_DAYS=0`, which switches the collector off. `POST /admin/purge` uses the same cutoff. After the upgrade, an administrator can reclaim trashed items at once from Settings → Instance → Storage → Trash with Delete permanently or Empty trash, whatever the retention setting. These actions refuse while a selected version is still uploading or being processed, judged by its status and last upload activity; wait for active work to finish before reclaiming it. A version inside a deleted file or project that stays in processing is marked failed by the hourly stuck-processing sweep once no transcode attempt has started on it for `STUCK_PROCESSING_TIMEOUT_HOURS`, which ends the refusal. With `STALE_UPLOAD_TIMEOUT_HOURS` or `STUCK_PROCESSING_TIMEOUT_HOURS` at 0 or less, abandoned work is not reclaimed either, and the message names the setting.
 
 **2. Upgrade, with the maintenance worker recreated alongside the API.** The backfill is a new Celery task on the `maintenance` queue, and a worker still running the old code does not know it: the worker rejects a queued backfill and that run is lost, and recreating the worker afterwards does not bring it back. If you triggered it too early, trigger it again once the worker is recreated.
 
@@ -1241,7 +1282,16 @@ An older API does not start on a database that a newer release has migrated: it 
 
 **Restore the backup you took before upgrading.** Follow [Database Backup](#database-backup): stop everything, recreate the database empty, restore, then set `FREEFRAME_VERSION` (or check out the older tag) and start. Anything written since the upgrade is lost.
 
-**Or migrate the database down while still on the new release.** This keeps what was written since the upgrade, minus what the older release cannot hold. For v1.23.x back to v1.22.x:
+**Or migrate the database down while still on the new release.** This keeps what was written since the upgrade, minus what the older release cannot hold. For v1.24.x back to v1.23.x:
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps api \
+  sh -c "cd /workspace/apps/api && alembic downgrade 9d2e5b7c41a8-1 && alembic upgrade f236700f0707"
+```
+
+Then set `FREEFRAME_VERSION=1.23.1` (or check out `v1.23.1`) and `up -d`. Run both commands as written: `alembic downgrade f236700f0707` on its own leaves one of v1.24.0's migrations applied, and the v1.23.x API refuses to start on the database. If uploads of files that are not media were allowed, first hard-delete every `assets` row with `asset_type = 'file'` and every `media_files` row with `file_type = 'file'`; v1.23.x cannot read them. The downgrade forgets which version was set as an asset's current version, which thumbnails were chosen, and the share link defaults.
+
+For v1.23.x back to v1.22.x:
 
 ```bash
 docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps api \

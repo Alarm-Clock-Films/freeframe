@@ -88,6 +88,7 @@ def _media_file(processed: str, raw: str, original: str) -> MagicMock:
     mf.s3_key_raw = raw
     mf.s3_key_download = None
     mf.s3_key_thumbnail = None
+    mf.thumbnail_key = None
     mf.original_filename = original
     return mf
 

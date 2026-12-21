@@ -1,6 +1,7 @@
 // ─── Enums ───────────────────────────────────────────────────────────────────
 
-export type AssetType = "image" | "image_carousel" | "audio" | "video";
+/** `file` is anything that is not media: stored and downloaded, never transcoded. */
+export type AssetType = "image" | "image_carousel" | "audio" | "video" | "file";
 
 export type AssetStatus = "draft" | "in_review" | "approved" | "rejected" | "archived";
 
@@ -29,7 +30,7 @@ export type ActivityAction =
   | "approved"
   | "rejected";
 
-export type FileType = "image" | "audio" | "video" | "document";
+export type FileType = "image" | "audio" | "video" | "document" | "file";
 
 export type MetadataFieldType = "text" | "number" | "date" | "select" | "multi_select";
 
@@ -63,6 +64,17 @@ export interface User {
 export interface InstanceSettings {
   storage_limit_bytes: number;
   storage_used_bytes: number;
+  /**
+   * For every member. Whether files that are not media may be uploaded; they
+   * are stored and downloaded as uploaded, and only media is transcoded.
+   */
+  allow_non_media_uploads?: boolean;
+  /**
+   * For every member. What the create dialog starts a new share link on: the
+   * values an admin saved under Settings → Instance → Share link defaults, or
+   * the built-in ones. Absent only from an older server.
+   */
+  share_link_defaults?: ShareLinkDefaults;
   /** Admins only. 0 sizes upload parts from each file; anything else is fixed. */
   upload_part_size_bytes?: number;
   /** Admins only. Whether people outside a project may download originals. */
@@ -289,6 +301,12 @@ export interface AssetVersion {
   /** When the upload last moved; see `mergeHistoryAssets`. */
   last_activity_at?: string | null;
   files?: MediaFile[];
+  /**
+   * Whether this is the version share links and the review page open with:
+   * the one set as current, else the newest ready one. Only
+   * `GET /assets/{id}/versions` says; elsewhere it is absent.
+   */
+  is_current?: boolean | null;
 }
 
 /** A version deleted on its own that can still be restored (`GET /assets/{id}/deleted-versions`). */
@@ -308,6 +326,9 @@ export interface DeletedAssetVersion {
 export interface AssetResponse extends Asset {
   latest_version: AssetVersion | null;
   thumbnail_url: string | null;
+  /** The signed-in user's own newest version of the asset, which need not be
+   *  `latest_version`. Only `/me/assets?filter=uploaded` sets it. */
+  uploaded_version?: AssetVersion | null;
 }
 
 export interface MediaFile {
@@ -320,6 +341,8 @@ export interface MediaFile {
   s3_key_raw: string | null;
   s3_key_processed: string | null;
   s3_key_thumbnail: string | null;
+  /** Whether someone chose this version's thumbnail (#703). Absent from an older server. */
+  has_custom_thumbnail?: boolean;
   width: number | null;
   height: number | null;
   duration_seconds: number | null;
@@ -455,6 +478,20 @@ export interface ShareLinkAppearance {
   show_card_info: boolean
 }
 
+/**
+ * What a new share link starts on (#704). A link's appearance without the
+ * accent colour, which the instance and project branding already cover, plus
+ * permission, downloads and an expiry in days after creation. Copied into a
+ * link when it is created; changing them leaves existing links alone.
+ */
+export interface ShareLinkDefaults {
+  permission: SharePermission
+  allow_download: boolean
+  /** Days after creation; absent or null means no expiry. */
+  expires_in_days?: number | null
+  appearance: Omit<ShareLinkAppearance, "accent_color">
+}
+
 export interface ShareLink {
   id: string;
   asset_id: string | null;
@@ -532,6 +569,8 @@ export interface FolderShareAssetItem {
   thumbnail_url: string | null
   file_size: number | null
   duration_seconds: number | null
+  /** Only for a file that is not media: its extension, lower case, no dot. */
+  file_extension?: string | null
   comment_count: number
   version_count?: number
   created_by_name: string | null

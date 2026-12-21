@@ -66,8 +66,9 @@ class Settings(BaseSettings):
     # Check a pooled connection before each use, and replace it if the database
     # dropped it (a restart, an idle timeout on a managed Postgres). Costs one
     # round trip per request; without it the first requests after a database
-    # restart fail. Always on when running on Vercel.
-    db_pool_pre_ping: bool = False
+    # restart fail. On by default, as upstream has it since v1.24.0; always on
+    # when running on Vercel.
+    db_pool_pre_ping: bool = True
     # Celery broker. Unset means REDIS_URL, or Vercel Queues (`vercel://`)
     # when running on Vercel. See docs/deployment-vercel.md.
     celery_broker_url: str | None = None
@@ -161,6 +162,10 @@ class Settings(BaseSettings):
     # ceiling, or a legitimately slow encode gets a second worker on top of it.
     # 0 disables the sweep.
     stuck_processing_timeout_hours: int = 6
+    # How many times the stuck-processing sweep will re-dispatch one version.
+    # Once the cap is reached the version is marked failed, because nothing
+    # re-queues a failed version. 0 disables the cap (the previous behaviour).
+    stuck_processing_max_requeues: int = 3
     stale_upload_timeout_hours: int = 24
 
     # Retention GC: rows soft-deleted (deleted_at) longer than this are hard-deleted and their

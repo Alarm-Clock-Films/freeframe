@@ -169,6 +169,16 @@ describe('Delete version on the review page', () => {
     expect(last.canDelete).toBe(allowed)
   })
 
+  // Download behind each version's ⋯ is for every role, as Download on the
+  // project page is; the server decides whether the original is offered (#671).
+  it.each(['owner', 'editor', 'reviewer', 'viewer'])('a %s may download a version', (role) => {
+    member.role = role
+    renderPage()
+
+    const last = switcherProps[switcherProps.length - 1]
+    expect(last.canDownload).toBe(true)
+  })
+
   it('refetches the versions and the comments once a version is deleted or restored', () => {
     member.role = 'editor'
     renderPage()
@@ -191,6 +201,18 @@ describe('Delete version on the review page', () => {
     })
 
     expect(await screen.findByText('v3 deleted — now showing v2')).toBeInTheDocument()
+  })
+
+  it('says so once a version is set as current', async () => {
+    member.role = 'editor'
+    renderPage()
+
+    const last = switcherProps[switcherProps.length - 1]
+    act(() => {
+      ;(last.onCurrentVersionSet as (v: unknown) => void)({ id: 'v2', version_number: 2 })
+    })
+
+    expect(await screen.findByText('v2 is now the current version')).toBeInTheDocument()
   })
 
   it('leaves the arrow keys to an open menu instead of going to the next asset', () => {

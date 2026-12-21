@@ -37,8 +37,11 @@ def _engine_options() -> dict:
     """
     if settings.running_on_vercel:
         return {"pool_pre_ping": True, "pool_recycle": 300, "pool_size": 2, "max_overflow": 8}
-    # Elsewhere the pool is the driver's default unless DB_POOL_SIZE,
-    # DB_MAX_OVERFLOW or DB_POOL_PRE_PING say otherwise (see config.py).
+    # Elsewhere the pool is the driver's default unless DB_POOL_SIZE or
+    # DB_MAX_OVERFLOW say otherwise, and each pooled connection is tested before
+    # it is handed out (a connection Postgres closed in a restart, failover or
+    # proxy idle timeout is replaced instead of failing the first request that
+    # draws it) unless DB_POOL_PRE_PING=false (see config.py).
     options: dict = {}
     if settings.db_pool_size is not None:
         options["pool_size"] = settings.db_pool_size

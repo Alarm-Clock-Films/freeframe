@@ -15,9 +15,9 @@ import pytest
 
 from packages.transcoder import image_processor
 from packages.transcoder.image_processor import (
-    AUDIO_DEMUXERS, AUDIO_TIMEOUT_SECONDS, IMAGE_DEMUXERS, IMAGE_TIMEOUT_SECONDS,
-    local_input_args, process_audio, process_image,
+    AUDIO_TIMEOUT_SECONDS, IMAGE_TIMEOUT_SECONDS, process_audio, process_image,
 )
+from packages.transcoder.input_policy import UPLOAD_DEMUXERS, upload_input_args
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 needs_ffmpeg = pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg and ffprobe")
@@ -27,7 +27,7 @@ def _value_after(cmd, flag):
     return cmd[cmd.index(flag) + 1]
 
 
-def _guarded(cmd, demuxers):
+def _guarded(cmd, demuxers=UPLOAD_DEMUXERS):
     """The guard is there, complete, and ahead of the input it guards."""
     input_at = cmd.index("-i") if "-i" in cmd else len(cmd) - 1
     assert cmd.index("-protocol_whitelist") < input_at
@@ -63,9 +63,10 @@ def _s3_writing(data: bytes):
 
 def test_no_playlist_or_script_demuxer_is_allowed():
     for name in ("hls", "dash", "concat", "applehttp", "image2pipe", "lavfi", "sdp", "rtsp"):
-        assert name not in IMAGE_DEMUXERS
-        assert name not in AUDIO_DEMUXERS
-    assert local_input_args(("a", "b")) == ["-protocol_whitelist", "file", "-format_whitelist", "a,b"]
+        assert name not in UPLOAD_DEMUXERS
+    assert upload_input_args(local=True) == [
+        "-protocol_whitelist", "file", "-format_whitelist", ",".join(UPLOAD_DEMUXERS),
+    ]
 
 
 def test_every_image_ffmpeg_run_is_guarded_and_time_limited(monkeypatch):
@@ -75,7 +76,7 @@ def test_every_image_ffmpeg_run_is_guarded_and_time_limited(monkeypatch):
 
     assert len(calls) == 2
     for cmd, kwargs in calls:
-        _guarded(cmd, IMAGE_DEMUXERS)
+        _guarded(cmd)
         assert kwargs["timeout"] == IMAGE_TIMEOUT_SECONDS
 
 
@@ -86,7 +87,7 @@ def test_every_audio_ffmpeg_run_is_guarded_and_time_limited(monkeypatch):
 
     assert [cmd[0] for cmd, _ in calls] == ["ffprobe", "ffmpeg"]
     for cmd, kwargs in calls:
-        _guarded(cmd, AUDIO_DEMUXERS)
+        _guarded(cmd)
         assert kwargs["timeout"]
     assert calls[1][1]["timeout"] == AUDIO_TIMEOUT_SECONDS
     assert result["duration_seconds"] == 1.5
