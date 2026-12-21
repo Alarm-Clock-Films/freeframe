@@ -221,6 +221,11 @@ merge (never rebase) `upstream/stable` into a branch, keep both sides of each co
 checks, and land it through a PR merged with **"Create a merge commit"**. GitHub's "N commits behind
 `Techiebutler/freeframe:main`" banner is expected and is not a reason to sync.
 
+Two standing rules for every sync (details in `docs/fork-sync.md`): **check each new upstream
+feature against the Vercel deployment** and make the tweaks it needs there (crons, queue
+subscriber, sandbox, env vars), and **when upstream fixes a security issue the fork already
+fixed, take upstream's fix and retire the fork's own**.
+
 ---
 
 ## Finding things & getting help
