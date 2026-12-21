@@ -223,6 +223,12 @@ privacy details and plan limits.
   and is stopped by `VERCEL_SANDBOX_TIMEOUT_MINUTES`. Its result reaches the
   app the usual way (database plus a live event). A sandbox that dies is
   picked up by the hourly `requeue-stuck-processing` job, as on Docker.
+- **A chosen thumbnail is made in a sandbox.** The API function has no
+  FFmpeg, so **Set as thumbnail** (a frame or an uploaded image) starts a
+  sandbox from the same image, renders the JPEG there and stores it. Allow a
+  few seconds more than on Docker, most of it the sandbox starting. Until the
+  `Worker image` workflow has built an image with this code, choosing a
+  thumbnail answers "The thumbnail could not be made".
 - **Queues deliver at least once.** A task can occasionally run twice. The
   housekeeping and transcode tasks are safe to repeat; a repeated email task
   sends a duplicate email.
@@ -278,4 +284,5 @@ there is no Vercel queue for it to consume.
 | `apps/api/tasks/worker.py` | Queue subscriber entrypoint |
 | `apps/api/routers/cron.py` | Cron endpoints that enqueue the beat tasks |
 | `apps/api/services/vercel_sandbox.py`, `apps/api/tasks/sandbox_runner.py` | Transcoding in a sandbox |
+| `apps/api/services/thumbnail_render.py`, `apps/api/tasks/sandbox_thumbnail.py` | Chosen thumbnails in a sandbox |
 | `apps/api/scripts/vercel_build.py` | Migrations at build time |

@@ -165,7 +165,7 @@ def set_thumbnail_from_frame(
     current_user: User = Depends(get_current_user),
 ):
     """Use the frame at `time_seconds` of the original upload as the thumbnail."""
-    from packages.transcoder.thumbnail import ThumbnailError, render_frame
+    from ..services.thumbnail_render import ThumbnailError, render_frame
 
     asset, version, media_file = _video_media_file(db, asset_id, version_id, current_user)
     # The player stopped at the end reports exactly the duration; the renderer
@@ -203,7 +203,7 @@ def set_thumbnail_from_image(
     database all block, and an `async def` would hold the event loop while
     they run.
     """
-    from packages.transcoder.thumbnail import ThumbnailError, image_format, render_image
+    from ..services.thumbnail_render import ThumbnailError, image_format, render_image
 
     asset, version, media_file = _video_media_file(db, asset_id, version_id, current_user)
     data = file.file.read(MAX_THUMBNAIL_IMAGE_BYTES + 1)

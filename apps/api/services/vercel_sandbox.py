@@ -188,3 +188,106 @@ def run_in_sandbox(task_name: str, args: list[Any], kwargs: Optional[dict[str, A
             client.close()
         except Exception:
             pass
+
+
+# ── Chosen thumbnails ────────────────────────────────────────────────────────
+# The thumbnail endpoints answer while the editor waits, so this runs in the
+# API request itself, not on the queue: start a sandbox, render one JPEG, read
+# it back, stop the sandbox. Seconds of FFmpeg work; most of the wait is the
+# sandbox starting.
+
+# Longer than the slowest render (a probe, then an input seek and an output
+# seek: 120 + 120 + 300 seconds in packages/transcoder/thumbnail.py).
+_THUMBNAIL_SANDBOX_LIMIT = timedelta(minutes=10)
+# Where the request, the uploaded image and the result live in the sandbox.
+_THUMBNAIL_DIR = "/tmp/ff-thumb"
+# Exit code of apps/api/tasks/sandbox_thumbnail.py when FFmpeg refused.
+_THUMBNAIL_ERROR_EXIT = 3
+
+
+class SandboxThumbnailError(RuntimeError):
+    """The sandbox could not make the thumbnail.
+
+    `str(e)` is safe to show an editor; `detail` is for the log only.
+    """
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
+
+
+def render_thumbnail_in_sandbox(request: dict[str, Any], image: Optional[bytes] = None) -> bytes:
+    """Run apps/api/tasks/sandbox_thumbnail.py on `request` in a new sandbox
+    and return the JPEG it made.
+
+    With `image`, those bytes are written into the sandbox first and the
+    request's `in_path` points at them. Raises SandboxThumbnailError when the
+    picture could not be made, whether FFmpeg refused it or the sandbox did
+    not run; SandboxUnavailable when no sandbox image is configured.
+    """
+    if not settings.vercel_sandbox_image:
+        raise SandboxUnavailable(
+            "Making a thumbnail on Vercel requires VERCEL_SANDBOX_IMAGE: the image "
+            "built from apps/api/Dockerfile.prod. See docs/deployment-vercel.md."
+        )
+    request = dict(request)
+    request_path = f"{_THUMBNAIL_DIR}/request.json"
+    out_path = f"{_THUMBNAIL_DIR}/thumbnail.jpg"
+    if image is not None:
+        request["in_path"] = f"{_THUMBNAIL_DIR}/upload"
+    # Kill the render before this invocation's own deadline, so the editor
+    # gets an answer rather than a gateway timeout.
+    kill_after = min(
+        _THUMBNAIL_SANDBOX_LIMIT - timedelta(seconds=30),
+        timedelta(seconds=max(30.0, _seconds_left_to_wait())),
+    )
+
+    client = _client()
+    sandbox = None
+    try:
+        sandbox = client.create_sandbox(
+            image=settings.vercel_sandbox_image,
+            env=sandbox_env(),
+            execution_time_limit=_THUMBNAIL_SANDBOX_LIMIT,
+            resources=_resources(),
+            tags={"app": "freeframe", "task": "thumbnail"},
+            destroy=False,
+        )
+        sandbox.fs.mkdir(_THUMBNAIL_DIR)
+        sandbox.fs.write_bytes(request_path, json.dumps(request).encode())
+        if image is not None:
+            sandbox.fs.write_bytes(request["in_path"], image)
+        done = sandbox.run_command(
+            "python",
+            ["-m", "apps.api.tasks.sandbox_thumbnail", request_path, out_path],
+            cwd=settings.vercel_sandbox_workdir,
+            kill_after=kill_after,
+            capture_output=True,
+        )
+        if done.returncode == _THUMBNAIL_ERROR_EXIT:
+            try:
+                answer = json.loads((done.stdout or "").strip().splitlines()[-1])
+                raise SandboxThumbnailError(str(answer["error"]), str(answer.get("detail") or ""))
+            except (ValueError, KeyError, IndexError, TypeError):
+                pass
+        if done.returncode != 0:
+            lines = (done.stderr or "").strip().splitlines()
+            raise SandboxThumbnailError(
+                "The thumbnail could not be made",
+                f"sandbox exit {done.returncode}: {lines[-1] if lines else ''}",
+            )
+        return sandbox.fs.read_bytes(out_path)
+    except (SandboxThumbnailError, SandboxUnavailable):
+        raise
+    except Exception as exc:
+        raise SandboxThumbnailError("The thumbnail could not be made", repr(exc)) from exc
+    finally:
+        if sandbox is not None:
+            try:
+                sandbox.stop()
+            except Exception:
+                log.warning("Could not stop thumbnail sandbox; its time limit will", exc_info=True)
+        try:
+            client.close()
+        except Exception:
+            pass
