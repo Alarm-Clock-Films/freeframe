@@ -87,6 +87,7 @@ Known hotspots and how they were settled:
 | `apps/api/routers/share.py` | The fork's bulk listing helpers (`_latest_ready_versions`, `_share_asset_items`, `_share_subfolder_items`) carry upstream's per-asset changes: a version set as current (v1.24.0) wins, thumbnails come from `MediaFile.thumbnail_key`, cards carry `file_extension`. Signed through `display_url(s)`. |
 | `apps/api/database.py` | Keep the fork's `_engine_options()`. `DB_POOL_PRE_PING` defaults to `true` since upstream pre-pings every connection (v1.24.0). |
 | `apps/api/routers/comments.py` | Upstream imports `settings` inside functions; the fork uses it at module level, so keep `from ..config import settings` at the top. |
+| `apps/api/routers/thumbnails.py` | Its two renders import `ThumbnailError`, `render_frame`, `render_image` and `image_format` from `..services.thumbnail_render`, not `packages.transcoder.thumbnail`: on Vercel that module renders in a sandbox. Keep upstream's endpoints otherwise. |
 | A file upstream deleted that the fork edited | Accept the delete and carry the fork's edit to wherever upstream moved that code. |
 
 For a file the fork changed only in small ways (colour classes, say), the
