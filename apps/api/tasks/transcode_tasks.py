@@ -16,7 +16,7 @@ from ..database import SessionLocal
 from ..models.asset import AssetVersion, MediaFile, ProcessingStatus, AssetType
 from ..models.asset import Asset
 from ..services.s3_service import get_s3_client
-from ..services.vercel_sandbox import run_in_sandbox, should_offload
+from ..services.vercel_sandbox import SandboxUnavailable, run_in_sandbox, should_offload
 from ..services.versions import newer_version_ready
 from ..config import settings
 
@@ -31,13 +31,73 @@ def _run_async(coro):
         loop.close()
 
 
+def _process_in_sandbox(task, asset_id: str, version_id: str) -> None:
+    """Run process_asset in a sandbox, and retry when it never got to do its work.
+
+    The task in the sandbox records its own failures. Nobody records a sandbox
+    that would not start (a rate limit, an API outage) or one that died before
+    the task could write anything (out of memory, a broken image): the version
+    would stay at `processing` until the stuck-processing sweep, hours later.
+    """
+    try:
+        code = run_in_sandbox("process_asset", [asset_id, version_id])
+        if not code or not _is_processing(version_id):
+            return
+        raise RuntimeError(f"the sandbox exited with code {code} before the transcode finished")
+    except Exception as exc:
+        log.warning("Sandbox transcode of version %s did not run: %s", version_id, exc)
+        # A missing image is a configuration problem; asking again cannot help.
+        if task.request.retries >= task.max_retries or isinstance(exc, SandboxUnavailable):
+            _fail_unstarted(asset_id, version_id)
+            raise
+        try:
+            raise task.retry(exc=exc)
+        except Retry:
+            raise
+        except Exception:
+            # The queue would not take the retry, so nothing else is coming.
+            _fail_unstarted(asset_id, version_id)
+            raise
+
+
+def _is_processing(version_id: str) -> bool:
+    db = SessionLocal()
+    try:
+        status = db.query(AssetVersion.processing_status).filter(
+            AssetVersion.id == uuid.UUID(version_id)
+        ).scalar()
+        return status == ProcessingStatus.processing
+    finally:
+        db.close()
+
+
+def _fail_unstarted(asset_id: str, version_id: str) -> None:
+    """Mark a version failed, and say so, unless something else resolved it."""
+    from .cleanup_tasks import _fail_if_still_processing
+
+    db = SessionLocal()
+    try:
+        if not _fail_if_still_processing(db, uuid.UUID(version_id)):
+            return
+        project_id = db.query(Asset.project_id).filter(Asset.id == uuid.UUID(asset_id)).scalar()
+        db.commit()
+    finally:
+        db.close()
+    _publish_event(str(project_id), "transcode_failed", {
+        "asset_id": asset_id,
+        "version_id": version_id,
+        "error": "The transcoder could not be started",
+    })
+    _notify_webhook("transcode_failed", asset_id, version_id)
+
+
 @celery_app.task(bind=True, max_retries=3, default_retry_delay=60)
 def process_asset(self, asset_id: str, version_id: str):
     """Main processing task dispatched after upload completes."""
     if should_offload():
         # TRANSCODE_RUNNER=vercel_sandbox: this same task runs in a sandbox
-        # that has FFmpeg. A failure to start one raises, so it is redelivered.
-        run_in_sandbox("process_asset", [asset_id, version_id])
+        # that has FFmpeg.
+        _process_in_sandbox(self, asset_id, version_id)
         return
     db = SessionLocal()
     try:

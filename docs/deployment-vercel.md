@@ -19,7 +19,7 @@ the scheduled housekeeping. What changes is which service runs each part.
 | `web` (Next.js)      | `web` service (`apps/web`), served at `/`                                 |
 | `api` (FastAPI)      | `api` service (repo root, `pyproject.toml`), served at `/api`             |
 | Traefik              | Vercel routing (`vercel.json` rewrites; `/api` is stripped as before)     |
-| `worker`, `email_worker`, `maintenance_worker` | One Celery queue subscriber on **Vercel Queues** (`apps/api/tasks/worker.py`) |
+| `worker`, `email_worker`, `maintenance_worker` | Two Celery queue subscribers on **Vercel Queues**: email (`apps/api/tasks/worker_email.py`) and everything else (`apps/api/tasks/worker.py`) |
 | FFmpeg in `worker`   | **Vercel Sandbox**, booted from the `apps/api/Dockerfile.prod` image       |
 | `beat`               | **Vercel Cron** (`crons` in `vercel.json` → `/api/internal/cron/*`)        |
 | `postgres`           | Any managed Postgres, e.g. **Neon** from the Vercel Marketplace            |
@@ -214,21 +214,27 @@ privacy details and plan limits.
   gap is not replayed; the page shows it on the next refresh, the same as when
   Redis drops a message.
 - **Request bodies are limited to 4.5 MB** by Vercel. Media uploads are not
-  affected (they go straight to the bucket), but a project poster image over
-  4.5 MB is refused; the Docker limit is 10 MB.
+  affected (they go straight to the bucket). A project cover or a thumbnail
+  image over 4 MB is scaled down in the browser first; a GIF cover over 4 MB is
+  refused, since scaling it would lose the animation.
 - **Email and maintenance tasks share the function time limit** (300 s by
-  default). An orphan sweep over a very large bucket may need several runs;
-  Vercel Queues redelivers a task that did not finish.
+  default). A task cut off there is not delivered again, because Celery
+  acknowledges a message before running it. The housekeeping jobs pick up where
+  they left off at their next scheduled run.
 - **A transcode that outlives the queue worker keeps going** in its sandbox
   and is stopped by `VERCEL_SANDBOX_TIMEOUT_MINUTES`. Its result reaches the
   app the usual way (database plus a live event). A sandbox that dies is
-  picked up by the hourly `requeue-stuck-processing` job, as on Docker.
+  picked up by the hourly `requeue-stuck-processing` job, as on Docker. One
+  that cannot be started, or that dies while the worker is still watching, is
+  tried again up to three times and then marked failed.
 - **A chosen thumbnail is made in a sandbox.** The API function has no
   FFmpeg, so **Set as thumbnail** (a frame or an uploaded image) starts a
   sandbox from the same image, renders the JPEG there and stores it. Allow a
   few seconds more than on Docker, most of it the sandbox starting. Until the
   `Worker image` workflow has built an image with this code, choosing a
   thumbnail answers "The thumbnail could not be made".
+- **An EDL export takes a few seconds longer.** Reading the camera's start
+  timecode needs `ffprobe`, so the export starts a sandbox for it.
 - **Queues deliver at least once.** A task can occasionally run twice. The
   housekeeping and transcode tasks are safe to repeat; a repeated email task
   sends a duplicate email.
@@ -270,8 +276,8 @@ reach the same broker as the Vercel functions: either point
 maintenance queues also need a Docker worker, as in `docker-compose.prod.yml`),
 or consume Vercel Queues from outside Vercel with the `vercel-poll://` broker
 from the `vercel-celery` package and a Vercel token. With a Redis broker,
-also remove the `[[tool.vercel.subscribers]]` block from `pyproject.toml`:
-there is no Vercel queue for it to consume.
+also remove both `[[tool.vercel.subscribers]]` blocks from `pyproject.toml`:
+there is no Vercel queue for them to consume.
 
 ---
 
@@ -280,8 +286,8 @@ there is no Vercel queue for it to consume.
 | File | Purpose |
 |------|---------|
 | `vercel.json` | Services, routing, cron schedules |
-| `pyproject.toml` | API dependencies for Vercel (kept in step with `apps/api/requirements.txt`), the FastAPI entrypoint, the queue subscriber and the build hook |
-| `apps/api/tasks/worker.py` | Queue subscriber entrypoint |
+| `pyproject.toml` | API dependencies for Vercel (kept in step with `apps/api/requirements.txt`), the FastAPI entrypoint, the queue subscribers and the build hook |
+| `apps/api/tasks/worker.py`, `apps/api/tasks/worker_email.py` | Queue subscriber entrypoints |
 | `apps/api/routers/cron.py` | Cron endpoints that enqueue the beat tasks |
 | `apps/api/services/vercel_sandbox.py`, `apps/api/tasks/sandbox_runner.py` | Transcoding in a sandbox |
 | `apps/api/services/thumbnail_render.py`, `apps/api/tasks/sandbox_thumbnail.py` | Chosen thumbnails in a sandbox |

@@ -37,6 +37,8 @@ IN_SANDBOX_ENV = "FREEFRAME_IN_SANDBOX"
 _DEADLINE_MARGIN_SECONDS = 20.0
 _FALLBACK_WAIT_SECONDS = 240.0
 _POLL_SECONDS = 5.0
+# Status checks that may fail in a row before the worker stops watching.
+_MAX_POLL_FAILURES = 5
 
 # Not forwarded into the sandbox. VERCEL=1 would make the task think it runs in
 # a Vercel Function (Vercel Queues broker, short SSE streams) and the OIDC token
@@ -129,13 +131,25 @@ def _resources():
     return SandboxResources(vcpus=settings.vercel_sandbox_vcpus)
 
 
+def _stop_quietly(sandbox) -> None:
+    try:
+        sandbox.stop()
+    except Exception:
+        log.warning("Could not stop sandbox %s; its time limit will", sandbox.name, exc_info=True)
+
+
 def run_in_sandbox(task_name: str, args: list[Any], kwargs: Optional[dict[str, Any]] = None) -> Optional[int]:
     """Run task `task_name` with these arguments in a new sandbox.
 
     Returns the task process's exit code if it finished while this invocation
     could still wait, or None if it is still running (it then ends on its own
-    or at the sandbox's time limit). Raises if the sandbox cannot be started,
-    so the queue delivers the message again.
+    or at the sandbox's time limit).
+
+    Raises only while the task cannot have started, so a caller may retry on an
+    exception without ever running the task twice at once. It has to retry
+    itself: Celery acknowledges a message before running it, so the queue does
+    not deliver a failed task again. Once the process exists, a failed status
+    check is logged and the sandbox is left to finish.
     """
     if not settings.vercel_sandbox_image:
         raise SandboxUnavailable(
@@ -159,25 +173,36 @@ def run_in_sandbox(task_name: str, args: list[Any], kwargs: Optional[dict[str, A
             destroy=False,
         )
         log.info("Started sandbox %s for %s%s", sandbox.name, task_name, list(args))
-        process = sandbox.create_process(
-            "python",
-            ["-m", "apps.api.tasks.sandbox_runner", payload],
-            cwd=settings.vercel_sandbox_workdir,
-            kill_after=limit - timedelta(seconds=30) if limit > timedelta(minutes=1) else limit,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            process = sandbox.create_process(
+                "python",
+                ["-m", "apps.api.tasks.sandbox_runner", payload],
+                cwd=settings.vercel_sandbox_workdir,
+                kill_after=limit - timedelta(seconds=30) if limit > timedelta(minutes=1) else limit,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            # The request may have reached the sandbox even so. Stopping it
+            # makes a retry safe, and does not leave it billed until its limit.
+            _stop_quietly(sandbox)
+            raise
 
         wait_until = time.monotonic() + _seconds_left_to_wait()
+        failures = 0
         while True:
-            process.refresh()
+            try:
+                process.refresh()
+                failures = 0
+            except Exception:
+                failures += 1
+                log.warning("Could not check sandbox %s (%d in a row)", sandbox.name, failures, exc_info=True)
+                if failures >= _MAX_POLL_FAILURES:
+                    return None
             if process.returncode is not None:
                 code = process.returncode
                 log.info("Sandbox %s finished %s with exit code %s", sandbox.name, task_name, code)
-                try:
-                    sandbox.stop()
-                except Exception:
-                    log.warning("Could not stop sandbox %s; its time limit will", sandbox.name, exc_info=True)
+                _stop_quietly(sandbox)
                 return code
             if time.monotonic() >= wait_until:
                 log.info("Sandbox %s still running %s; leaving it to finish", sandbox.name, task_name)
@@ -283,10 +308,51 @@ def render_thumbnail_in_sandbox(request: dict[str, Any], image: Optional[bytes] 
         raise SandboxThumbnailError("The thumbnail could not be made", repr(exc)) from exc
     finally:
         if sandbox is not None:
-            try:
-                sandbox.stop()
-            except Exception:
-                log.warning("Could not stop thumbnail sandbox; its time limit will", exc_info=True)
+            _stop_quietly(sandbox)
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+# ── Probes ───────────────────────────────────────────────────────────────────
+
+_PROBE_SANDBOX_LIMIT = timedelta(minutes=2)
+
+
+def ffprobe_in_sandbox(
+    args: list[str], input_url: str, timeout: float,
+) -> "subprocess.CompletedProcess[str]":
+    """`ffprobe *args input_url` in a new sandbox, for an API request that needs
+    one short probe. `timeout` bounds the probe, not the sandbox's start.
+
+    The sandbox gets none of the app's configuration: it only opens an uploaded
+    file. The presigned URL goes in the process environment, so it shows in
+    neither the command nor a log of it.
+    """
+    if not settings.vercel_sandbox_image:
+        raise SandboxUnavailable("Probing a file on Vercel requires VERCEL_SANDBOX_IMAGE")
+    client = _client()
+    sandbox = None
+    try:
+        sandbox = client.create_sandbox(
+            image=settings.vercel_sandbox_image,
+            execution_time_limit=_PROBE_SANDBOX_LIMIT,
+            resources=_resources(),
+            tags={"app": "freeframe", "task": "probe"},
+            destroy=False,
+        )
+        done = sandbox.run_command(
+            "sh",
+            ["-c", 'exec ffprobe "$@" "$FREEFRAME_PROBE_URL"', "ffprobe", *args],
+            env={"FREEFRAME_PROBE_URL": input_url},
+            kill_after=timedelta(seconds=timeout),
+            capture_output=True,
+        )
+        return subprocess.CompletedProcess(["ffprobe", *args], done.returncode, done.stdout, done.stderr)
+    finally:
+        if sandbox is not None:
+            _stop_quietly(sandbox)
         try:
             client.close()
         except Exception:

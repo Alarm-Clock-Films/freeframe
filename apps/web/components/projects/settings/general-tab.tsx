@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils'
 import { getGradientForProject } from '@/lib/gradient-utils'
 import { isProjectListKey } from '@/lib/project-keys'
 import { AVATAR_INPUT_TYPES, AVATAR_MAX_INPUT_BYTES } from '@/lib/avatar-image'
+import { fitImage } from '@/lib/fit-image'
 import { CUSTOM_FOOTER_MAX, resolveShareLogoUrl, uploadProjectLogo } from '@/lib/project-branding'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -211,7 +212,7 @@ export function ProjectGeneralTab({ project }: { project: Project }) {
     if (sentCover.kind === 'set') {
       try {
         const form = new FormData()
-        form.append('file', sentCover.file)
+        form.append('file', await fitImage(sentCover.file))
         const updated = await api.upload<Project>(`/projects/${projectId}/poster`, form)
         setSavedCoverUrl(updated.poster_url ?? null)
         setCover((c) => (c === sentCover ? KEEP : c))

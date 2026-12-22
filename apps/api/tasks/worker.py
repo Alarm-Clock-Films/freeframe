@@ -1,14 +1,11 @@
 """Celery worker entrypoint for Vercel Queues.
 
-pyproject.toml declares this module as a queue subscriber:
-
-    [[tool.vercel.subscribers]]
-    entrypoint = "apps.api.tasks.worker:app"
-
-At build time Vercel imports it, reads the queues the Celery app declares and
-compiles a queue-triggered function that consumes all of them. Every task
-module is imported here so each task is registered before that happens; the
-`include=` list on the app is only read when a classic `celery worker` boots.
+pyproject.toml declares this module as a queue subscriber for every queue but
+the email ones, which worker_email.py serves in a function of its own. At build
+time Vercel imports it, reads the queues the Celery app declares and compiles a
+queue-triggered function for those listed under `topics`. Every task module is
+imported here so each task is registered before that happens; the `include=`
+list on the app is only read when a classic `celery worker` boots.
 
 Docker deployments never import this module; they run `celery -A
 apps.api.tasks.celery_app worker` as before.

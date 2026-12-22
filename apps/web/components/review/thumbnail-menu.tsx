@@ -4,6 +4,7 @@ import * as React from 'react'
 import { Camera, ImageIcon, ImageUp, Loader2, RotateCcw } from 'lucide-react'
 
 import { api } from '@/lib/api'
+import { fitImage } from '@/lib/fit-image'
 import { cn, formatTimecode } from '@/lib/utils'
 import { DotsMenu, MenuAction, MenuSeparator } from '@/components/shared/item-menu'
 import { useToast } from '@/components/shared/toast'
@@ -82,11 +83,12 @@ export function ThumbnailMenu({
       `Thumbnail set to the frame at ${formatTimecode(currentTime)}`,
     )
 
-  const uploadImage = (file: File) => {
-    const form = new FormData()
-    form.append('file', file)
-    return run(() => api.upload<ThumbnailResponse>(`${base}/image`, form), 'Thumbnail image uploaded')
-  }
+  const uploadImage = (file: File) =>
+    run(async () => {
+      const form = new FormData()
+      form.append('file', await fitImage(file))
+      return api.upload<ThumbnailResponse>(`${base}/image`, form)
+    }, 'Thumbnail image uploaded')
 
   const reset = () => run(() => api.delete<ThumbnailResponse>(base), 'Thumbnail reset to automatic')
 

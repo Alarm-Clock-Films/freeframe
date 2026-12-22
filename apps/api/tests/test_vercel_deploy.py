@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from celery.exceptions import Reject, Retry
 
 from apps.api.config import Settings, settings
 from apps.api.services import event_service, vercel_sandbox
@@ -313,6 +314,23 @@ def test_pyproject_dependencies_match_requirements_txt():
     assert "vercel" in vercel_deps
 
 
+def test_every_queue_has_exactly_one_subscriber():
+    """Vercel builds one function per subscriber, for the topics it lists. A
+    queue nobody lists is published to and never read; email shares no function
+    with the transcodes, which hold theirs for minutes."""
+    from apps.api.tasks.celery_app import celery_app
+
+    tool = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["vercel"]
+    topics = [t for s in tool["subscribers"] for t in s["topics"]]
+    # vercel-celery's names: celery-<app>-<queue>, with "_" escaped as "__".
+    expected = {f"celery-{celery_app.main}-{q.name.replace('_', '__')}" for q in celery_app.conf.task_queues}
+    assert len(topics) == len(set(topics))
+    assert set(topics) == expected
+    for s in tool["subscribers"]:
+        kinds = {"email" in t for t in s["topics"]}
+        assert len(kinds) == 1, s
+
+
 def test_pyproject_entrypoints_resolve():
     import importlib
 
@@ -444,6 +462,71 @@ def test_run_in_sandbox_leaves_a_long_task_running(fake_sandbox, monkeypatch):
     fake_sandbox.client.close.assert_called_once()
 
 
+def test_run_in_sandbox_stops_the_sandbox_when_the_task_cannot_start(fake_sandbox):
+    """Raising means "safe to retry", so nothing may be left running."""
+    fake_sandbox.sandbox.create_process.side_effect = RuntimeError("timeout")
+    with pytest.raises(RuntimeError):
+        vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"])
+    fake_sandbox.sandbox.stop.assert_called_once()
+
+
+def test_run_in_sandbox_survives_failed_status_checks(fake_sandbox, monkeypatch):
+    """Raising here would have the caller start a second transcode beside this one."""
+    monkeypatch.setattr(vercel_sandbox, "_seconds_left_to_wait", lambda: 60)
+    process = MagicMock(returncode=None)
+    fake_sandbox.sandbox.create_process.return_value = process
+
+    def finishes():
+        process.returncode = 0
+
+    outcomes = iter([ConnectionError("blip"), None])
+
+    def refresh():
+        outcome = next(outcomes)
+        if outcome:
+            raise outcome
+        finishes()
+
+    process.refresh.side_effect = refresh
+    assert vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"]) == 0
+
+    process.returncode = None
+    process.refresh.side_effect = ConnectionError("gone")
+    fake_sandbox.sandbox.stop.reset_mock()
+    assert vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"]) is None
+    fake_sandbox.sandbox.stop.assert_not_called()
+
+
+def test_ffprobe_in_sandbox_keeps_config_and_url_out(fake_sandbox):
+    fake_sandbox.sandbox.run_command.return_value = SimpleNamespace(returncode=0, stdout="{}", stderr="")
+    done = vercel_sandbox.ffprobe_in_sandbox(["-v", "error"], "https://s3/raw?sig=secret", timeout=15)
+
+    assert (done.returncode, done.stdout) == (0, "{}")
+    assert "env" not in fake_sandbox.client.create_sandbox.call_args.kwargs
+    call = fake_sandbox.sandbox.run_command.call_args
+    assert "secret" not in str(call.args)
+    assert call.kwargs["env"] == {"FREEFRAME_PROBE_URL": "https://s3/raw?sig=secret"}
+    fake_sandbox.sandbox.stop.assert_called_once()
+
+
+def test_the_edl_timecode_probe_runs_in_a_sandbox_on_vercel(monkeypatch):
+    """The API function has no ffprobe: the probe failed quietly there and every
+    EDL started at 01:00:00:00 whatever timecode the camera recorded."""
+    import subprocess
+    from apps.api.routers import comments
+
+    monkeypatch.setattr(comments, "should_offload", lambda: True)
+    monkeypatch.setattr(comments.s3_service, "generate_internal_presigned_get_url", lambda *a, **k: "https://s3/raw")
+    probed = json.dumps({"streams": [{"codec_type": "video", "tags": {"timecode": "10:20:30:05"}}]})
+    with patch.object(comments, "ffprobe_in_sandbox",
+                      return_value=subprocess.CompletedProcess([], 0, probed, "")) as probe, \
+         patch.object(comments.subprocess, "run") as local:
+        tc = comments._probe_source_timecode(SimpleNamespace(id="m", s3_key_raw="raw/x.mov"), SimpleNamespace(timebase=25))
+    assert tc == "10:20:30:05"
+    assert probe.call_args.args[1] == "https://s3/raw"
+    local.assert_not_called()
+
+
 def test_run_in_sandbox_needs_an_image(monkeypatch):
     monkeypatch.setattr(settings, "vercel_sandbox_image", None)
     with pytest.raises(vercel_sandbox.SandboxUnavailable):
@@ -456,11 +539,105 @@ def test_process_asset_offloads_without_touching_the_database(monkeypatch):
     monkeypatch.setattr(transcode_tasks, "should_offload", lambda: True)
     session = MagicMock()
     monkeypatch.setattr(transcode_tasks, "SessionLocal", session)
-    with patch.object(transcode_tasks, "run_in_sandbox") as run:
-        aid, vid = str(uuid.uuid4()), str(uuid.uuid4())
-        transcode_tasks.process_asset.run(aid, vid)
-    run.assert_called_once_with("process_asset", [aid, vid])
-    session.assert_not_called()
+    # 0: it finished. None: still running when the worker had to return.
+    for code in (0, None):
+        with patch.object(transcode_tasks, "run_in_sandbox", return_value=code) as run:
+            aid, vid = str(uuid.uuid4()), str(uuid.uuid4())
+            transcode_tasks.process_asset.run(aid, vid)
+        run.assert_called_once_with("process_asset", [aid, vid])
+        session.assert_not_called()
+
+
+@pytest.fixture
+def offloaded(monkeypatch):
+    """process_asset handing its work to a sandbox, with everything around it stubbed."""
+    from apps.api.tasks import cleanup_tasks, transcode_tasks as tt
+
+    monkeypatch.setattr(tt, "should_offload", lambda: True)
+    monkeypatch.setattr(tt, "SessionLocal", MagicMock())
+    stubs = SimpleNamespace(
+        task=tt.process_asset, ids=(str(uuid.uuid4()), str(uuid.uuid4())),
+        run=MagicMock(), processing=MagicMock(return_value=True),
+        fail=MagicMock(return_value=True), event=MagicMock(), webhook=MagicMock(),
+        retry=MagicMock(side_effect=Retry()),
+    )
+    monkeypatch.setattr(tt, "run_in_sandbox", stubs.run)
+    monkeypatch.setattr(tt, "_is_processing", stubs.processing)
+    monkeypatch.setattr(tt, "_publish_event", stubs.event)
+    monkeypatch.setattr(tt, "_notify_webhook", stubs.webhook)
+    monkeypatch.setattr(cleanup_tasks, "_fail_if_still_processing", stubs.fail)
+    monkeypatch.setattr(tt.process_asset, "retry", stubs.retry)
+    return stubs
+
+
+def test_a_sandbox_that_does_not_start_is_retried(offloaded):
+    """Celery acknowledges the message before the task runs, so Vercel Queues
+    never delivers it again: without a retry the upload stayed at `processing`
+    until the stuck-processing sweep six hours later."""
+    offloaded.run.side_effect = RuntimeError("429 too many sandboxes")
+    with pytest.raises(Retry):
+        offloaded.task.run(*offloaded.ids)
+    offloaded.fail.assert_not_called()
+
+
+def test_a_sandbox_that_died_before_recording_anything_is_retried(offloaded):
+    offloaded.run.return_value = 137
+    with pytest.raises(Retry):
+        offloaded.task.run(*offloaded.ids)
+
+
+def test_a_failure_the_sandbox_recorded_is_not_retried(offloaded):
+    offloaded.run.return_value = 1
+    offloaded.processing.return_value = False
+    offloaded.task.run(*offloaded.ids)
+    offloaded.retry.assert_not_called()
+
+
+def _assert_announced_as_failed(offloaded):
+    offloaded.fail.assert_called_once()
+    assert offloaded.event.call_args.args[1] == "transcode_failed"
+    offloaded.webhook.assert_called_once_with("transcode_failed", *offloaded.ids)
+
+
+def test_a_sandbox_that_never_starts_ends_as_failed(offloaded):
+    offloaded.run.side_effect = RuntimeError("still down")
+    offloaded.task.push_request(retries=offloaded.task.max_retries)
+    try:
+        with pytest.raises(RuntimeError, match="still down"):
+            offloaded.task.run(*offloaded.ids)
+    finally:
+        offloaded.task.pop_request()
+    offloaded.retry.assert_not_called()
+    _assert_announced_as_failed(offloaded)
+    # What went wrong is for the log, not for everyone watching the project.
+    assert "still down" not in str(offloaded.event.call_args)
+
+
+def test_a_retry_the_queue_refuses_ends_as_failed(offloaded):
+    offloaded.run.side_effect = RuntimeError("down")
+    offloaded.retry.side_effect = Reject("queue unreachable")
+    with pytest.raises(Reject):
+        offloaded.task.run(*offloaded.ids)
+    _assert_announced_as_failed(offloaded)
+
+
+def test_a_missing_sandbox_image_fails_at_once(offloaded):
+    offloaded.run.side_effect = vercel_sandbox.SandboxUnavailable("no image")
+    with pytest.raises(vercel_sandbox.SandboxUnavailable):
+        offloaded.task.run(*offloaded.ids)
+    offloaded.retry.assert_not_called()
+    _assert_announced_as_failed(offloaded)
+
+
+def test_a_watermark_sandbox_that_does_not_start_is_retried(monkeypatch):
+    from apps.api.tasks import watermark_tasks
+
+    monkeypatch.setattr(vercel_sandbox, "should_offload", lambda: True)
+    with patch.object(vercel_sandbox, "run_in_sandbox", side_effect=RuntimeError("down")), \
+         patch.object(watermark_tasks.apply_watermark, "retry", side_effect=Retry()) as retry:
+        with pytest.raises(Retry):
+            watermark_tasks.apply_watermark.run("a", "txt", "center", 0.5, None)
+    retry.assert_called_once()
 
 
 def test_apply_watermark_offloads(monkeypatch):
