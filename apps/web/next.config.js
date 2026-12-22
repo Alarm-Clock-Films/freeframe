@@ -19,6 +19,10 @@ if (onVercel && !process.env.NEXT_PUBLIC_API_URL) {
 // when BOTID_COOKIE_SECRET is set, so this alone changes nothing for sign-in.
 if (onVercel) {
   env.NEXT_PUBLIC_BOTID = '1'
+  // Vercel refuses a request body over 4.5 MB before it reaches the API, so
+  // pictures sent through the API are made to fit (lib/fit-image.ts). Below the
+  // limit, to leave room for the rest of the form.
+  env.NEXT_PUBLIC_API_IMAGE_MAX_BYTES = String(4 * 1024 * 1024)
 }
 
 /**

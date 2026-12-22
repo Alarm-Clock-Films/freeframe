@@ -79,6 +79,7 @@ Known hotspots and how they were settled:
 | `apps/api/main.py` | Keep upstream's middleware order. Add `SecurityHeadersMiddleware` last so it wraps every response, and don't register the rate-limit or setup-guard middleware twice. |
 | `apps/api/routers/auth.py` | Keep the fork's per-address sign-in code limit (`reserve_magic_code_send` / `clear_magic_code_sends`, counted against `user.email`) next to upstream's logic. |
 | `apps/api/tasks/celery_app.py` | `send_task_safe` must dispatch inline when `settings.running_on_vercel or settings.uses_vercel_queues`; otherwise use upstream's mechanism (currently a bounded `_dispatch_executor`). |
+| `apps/api/routers/comments.py` (EDL timecode) | `_probe_source_timecode` runs `ffprobe` through `ffprobe_in_sandbox` when `should_offload()`; the API function has no `ffprobe`. |
 | `apps/web/stores/branding-store.ts` | Keep the fork's `cached` flag, `brandingFetchedAt` and `FETCH_TIMEOUT_MS`, which drive first-paint branding. Logo URLs are stable since v1.21.0, so add no expiry. |
 | `apps/web/app/layout.tsx` | Keep the fork's Vercel Insights and noindex alongside upstream's changes. Both sides export `dynamic = "force-dynamic"`; keep one, or the build fails. |
 | `apps/web/proxy.ts` | Keep the fork's `new URL(..., request.url)` (it resolves a relative `/api`) with upstream's `API_INTERNAL_URL` and timeout. Tests reading `fetch`'s first argument compare it with `String(...)`. |
@@ -175,6 +176,7 @@ upstream/stable`, and for each new feature check the list below against
 | Upstream adds… | On Vercel it needs… |
 |---|---|
 | A new Celery task, or a new module in `celery_app`'s `include=` | An import in `apps/api/tasks/worker.py`, so the queue subscriber registers it. Dispatch through `send_task_safe`. |
+| A new Celery queue in `task_queues` | Its topic under one of the `[[tool.vercel.subscribers]]` in `pyproject.toml`, or nothing reads it. |
 | A new `beat_schedule` entry in `tasks/celery_app.py` | A matching endpoint in `apps/api/routers/cron.py` and a `crons` entry in `vercel.json` (Vercel has no beat). |
 | A new setting or env var | Add it to the Vercel project's Environment Variables if its default is wrong for Vercel, and note it in the "Environment variables" section of `deployment-vercel.md`. Check whether `running_on_vercel` should change its default (as `frontend_url` does). |
 | New code that runs FFmpeg, ffprobe or another binary in the API or a task | It has to run in the **Vercel Sandbox** (the API function has no FFmpeg): route it through `services/vercel_sandbox.py` like `services/thumbnail_render.py` does for thumbnails. |
@@ -182,7 +184,7 @@ upstream/stable`, and for each new feature check the list below against
 | A new long-running background process, daemon or extra Docker service | No equivalent on Vercel. Redesign it as a queued task, a cron job or a sandbox run, and ask the user if none fits. |
 | A long-lived connection (SSE, WebSocket, long polling) | SSE streams end at `SSE_MAX_STREAM_SECONDS` and reconnect; WebSockets are not supported by Vercel Functions. |
 | Files written to local disk to be read later | Only `/tmp` is writable, per invocation. Use S3. |
-| Request bodies sent through the API larger than 4.5 MB | Vercel refuses them. Use a presigned upload straight to the bucket. |
+| Request bodies sent through the API larger than 4.5 MB | Vercel refuses them. Use a presigned upload straight to the bucket, or for a picture pass it through `fitImage` (`apps/web/lib/fit-image.ts`). |
 | A new Python dependency in `apps/api/requirements.txt` | The same pin in `pyproject.toml` (step 3 table). A dependency needing a system library may not install on Vercel's Python runtime. |
 | A new web route, middleware, `next.config` or server-side fetch | Server code must reach the API through `serverApiBase()` (`lib/server-api.ts`), never `INTERNAL_API_URL` / `http://api:8000`. `NEXT_PUBLIC_BASE_PATH` isn't supported on Vercel. |
 | A new top-level path the API serves (outside `/api`) | A rewrite in `vercel.json`, or it is routed to the web service. |

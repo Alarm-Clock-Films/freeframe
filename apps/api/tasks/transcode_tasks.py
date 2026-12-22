@@ -16,7 +16,8 @@ from ..database import SessionLocal
 from ..models.asset import AssetVersion, MediaFile, ProcessingStatus, AssetType
 from ..models.asset import Asset
 from ..services.s3_service import get_s3_client
-from ..services.vercel_sandbox import run_in_sandbox, should_offload
+from ..services.sandbox_watch import offload
+from ..services.vercel_sandbox import SandboxUnavailable, should_offload
 from ..services.versions import newer_version_ready
 from ..config import settings
 
@@ -31,13 +32,90 @@ def _run_async(coro):
         loop.close()
 
 
+def _process_in_sandbox(task, asset_id: str, version_id: str) -> None:
+    """Start process_asset in a sandbox, and retry when it would not start.
+
+    The task in the sandbox records its own failures, and the watcher reports
+    one that died first (`sandbox_ended_early`). Nobody else would report one
+    that never started (a rate limit, an API outage).
+    """
+    try:
+        offload("process_asset", [asset_id, version_id], attempt=task.request.retries)
+    except Exception as exc:
+        log.warning("Sandbox transcode of version %s did not start: %s", version_id, exc)
+        # A missing image is a configuration problem; asking again cannot help.
+        if task.request.retries >= task.max_retries or isinstance(exc, SandboxUnavailable):
+            _fail_unfinished(asset_id, version_id)
+            raise
+        try:
+            raise task.retry(exc=exc)
+        except Retry:
+            raise
+        except Exception:
+            # The queue would not take the retry, so nothing else is coming.
+            _fail_unfinished(asset_id, version_id)
+            raise
+
+
+def sandbox_ended_early(asset_id: str, version_id: str, *, attempt: int, timed_out: bool) -> None:
+    """A transcode's sandbox ended without success. Unless the task recorded an
+    outcome itself, run it again, or fail it when that cannot help: it used up
+    its attempts, or the whole time limit."""
+    if not _is_processing(version_id):
+        return
+    if timed_out:
+        _fail_unfinished(asset_id, version_id, "The transcode took longer than this server allows")
+        return
+    if attempt < process_asset.max_retries:
+        try:
+            process_asset.apply_async(
+                args=(asset_id, version_id), retries=attempt + 1, ignore_result=True)
+            return
+        except Exception:
+            log.warning("Could not queue version %s again", version_id, exc_info=True)
+    _fail_unfinished(asset_id, version_id, "The transcoder stopped unexpectedly")
+
+
+def _is_processing(version_id: str) -> bool:
+    db = SessionLocal()
+    try:
+        status = db.query(AssetVersion.processing_status).filter(
+            AssetVersion.id == uuid.UUID(version_id)
+        ).scalar()
+        return status == ProcessingStatus.processing
+    finally:
+        db.close()
+
+
+def _fail_unfinished(
+    asset_id: str, version_id: str, error: str = "The transcoder could not be started",
+) -> None:
+    """Mark a version failed, and say so, unless something else resolved it."""
+    from .cleanup_tasks import _fail_if_still_processing
+
+    db = SessionLocal()
+    try:
+        if not _fail_if_still_processing(db, uuid.UUID(version_id)):
+            return
+        project_id = db.query(Asset.project_id).filter(Asset.id == uuid.UUID(asset_id)).scalar()
+        db.commit()
+    finally:
+        db.close()
+    _publish_event(str(project_id), "transcode_failed", {
+        "asset_id": asset_id,
+        "version_id": version_id,
+        "error": error,
+    })
+    _notify_webhook("transcode_failed", asset_id, version_id)
+
+
 @celery_app.task(bind=True, max_retries=3, default_retry_delay=60)
 def process_asset(self, asset_id: str, version_id: str):
     """Main processing task dispatched after upload completes."""
     if should_offload():
         # TRANSCODE_RUNNER=vercel_sandbox: this same task runs in a sandbox
-        # that has FFmpeg. A failure to start one raises, so it is redelivered.
-        run_in_sandbox("process_asset", [asset_id, version_id])
+        # that has FFmpeg.
+        _process_in_sandbox(self, asset_id, version_id)
         return
     db = SessionLocal()
     try:
@@ -388,7 +466,7 @@ def backfill_media_metadata(self):
     duration/width/height/fps on already-processed media. Idempotent —
     only touches rows where duration_seconds IS NULL."""
     if should_offload():
-        run_in_sandbox("backfill_media_metadata", [])
+        offload("backfill_media_metadata", [])
         return
     import subprocess
     from packages.transcoder.ffmpeg_transcoder import (

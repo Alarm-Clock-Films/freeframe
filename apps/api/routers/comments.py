@@ -57,6 +57,7 @@ from ..services import comment_export
 from ..services.branding_service import DEFAULT_ORG_NAME
 from ..services.guests import resolve_guest
 from ..services.versions import current_version
+from ..services.vercel_sandbox import ffprobe_in_sandbox, should_offload
 from ..services.permissions import (
     require_asset_access, can_access_asset, can_access_asset_audited,
     validate_share_link_with_session, validate_asset_in_share,
@@ -97,22 +98,25 @@ def _probe_source_timecode(media_file: Optional[MediaFile], spec) -> Optional[st
 
     try:
         source_url = s3_service.generate_internal_presigned_get_url(raw_key, expires_in=300)
-        result = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                *upload_input_args(),
-                "-show_entries",
-                "stream=codec_type:stream_tags=timecode:format_tags=timecode",
-                "-of",
-                "json",
-                source_url,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+        probe_args = [
+            "-v",
+            "error",
+            *upload_input_args(),
+            "-show_entries",
+            "stream=codec_type:stream_tags=timecode:format_tags=timecode",
+            "-of",
+            "json",
+        ]
+        if should_offload():
+            # A Vercel Function has no ffprobe.
+            result = ffprobe_in_sandbox(probe_args, source_url, timeout=15)
+        else:
+            result = subprocess.run(
+                ["ffprobe", *probe_args, source_url],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
     except Exception as exc:
         log.warning(
             "Could not probe embedded timecode for media file %s (%s)",
