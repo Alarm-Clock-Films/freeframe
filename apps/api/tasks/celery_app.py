@@ -41,6 +41,7 @@ celery_app = Celery(
         "apps.api.tasks.cleanup_tasks",
         "apps.api.tasks.storage_tasks",
         "apps.api.tasks.webhook_tasks",
+        "apps.api.tasks.sandbox_tasks",
     ],
 )
 
@@ -67,6 +68,7 @@ celery_app.conf.update(
         Queue("email_low"),    # Mentions, comments - can be delayed
         Queue("maintenance"),  # Housekeeping - long, I/O heavy, latency-insensitive
         Queue("webhooks"),     # Outgoing webhook deliveries - retried, can wait
+        Queue("sandboxes"),    # Watching Vercel Sandboxes; only used on Vercel
     ),
     task_default_queue="default",
     task_ignore_result=settings.uses_vercel_queues,
@@ -89,6 +91,9 @@ celery_app.conf.update(
         # is a full FFmpeg re-encode, so it belongs with the other transcoding
         # work rather than behind an hour-long bucket sweep.
         "apply_watermark": {"queue": "transcoding"},
+        # Only the Vercel deployment has sandboxes to watch, and no Docker worker
+        # reads their queue.
+        "watch_sandboxes": {"queue": "sandboxes" if settings.uses_vercel_queues else "maintenance"},
         # Its own queue, consumed by the `webhook_worker` service alone, so a slow
         # or dead endpoint never holds a transcode, an email, or a housekeeping
         # slot and the queue can be scaled apart.
@@ -107,6 +112,16 @@ celery_app.conf.update(
         "apps.api.tasks.email_tasks.*": {"rate_limit": "10/s"},  # 10 emails per second
     },
 )
+
+if settings.uses_vercel_queues:
+    # The embedded worker runs one task at a time and by default takes four
+    # messages; it holds any others for 30 seconds and then refuses them, and a
+    # refused one comes back only when its five-minute lease has run out. Let a
+    # burst wait for its turn instead, for less than a function's 300 seconds.
+    celery_app.conf.worker_prefetch_multiplier = 0
+    celery_app.conf.broker_transport_options = {
+        **celery_app.conf.broker_transport_options, "push_handoff_wait_seconds": 200,
+    }
 
 celery_app.conf.beat_schedule = {
     "due-date-reminders": {

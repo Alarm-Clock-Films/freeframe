@@ -29,13 +29,15 @@ def apply_watermark(
     image_key: str | None,
 ):
     """Burn a text watermark into a video/image asset and upload the result to S3."""
-    from ..services.vercel_sandbox import run_in_sandbox, should_offload
+    from ..services.sandbox_watch import offload
+    from ..services.vercel_sandbox import should_offload
     if should_offload():
         try:
-            run_in_sandbox("apply_watermark", [asset_id, watermark_text, position, opacity, image_key])
+            offload("apply_watermark", [asset_id, watermark_text, position, opacity, image_key],
+                    attempt=self.request.retries)
         except Exception as exc:
             # The sandbox did not start. The queue will not deliver this again
-            # by itself; see run_in_sandbox.
+            # by itself; see start_in_sandbox.
             raise self.retry(exc=exc)
         return
     from ..services.s3_service import get_s3_client, put_object

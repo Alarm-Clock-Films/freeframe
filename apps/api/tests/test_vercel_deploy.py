@@ -411,22 +411,9 @@ def test_sandbox_env_forwards_app_config_only():
     assert env["FRONTEND_URL"] == settings.frontend_url
 
 
-class _FakeProcess:
-    def __init__(self, finishes_after: int):
-        self._polls = finishes_after
-        self.returncode = None
-
-    def refresh(self):
-        self._polls -= 1
-        if self._polls <= 0:
-            self.returncode = 0
-        return self
-
-
 @pytest.fixture
 def fake_sandbox(monkeypatch):
     monkeypatch.setattr(settings, "vercel_sandbox_image", "freeframe-worker:latest")
-    monkeypatch.setattr(vercel_sandbox, "_POLL_SECONDS", 0)
     monkeypatch.setattr(vercel_sandbox, "_resources", lambda: "resources")
     sandbox = MagicMock()
     sandbox.name = "sbx_1"
@@ -436,11 +423,10 @@ def fake_sandbox(monkeypatch):
     return SimpleNamespace(client=client, sandbox=sandbox)
 
 
-def test_run_in_sandbox_runs_the_task_and_stops_the_sandbox(fake_sandbox, monkeypatch):
-    monkeypatch.setattr(vercel_sandbox, "_seconds_left_to_wait", lambda: 60)
-    fake_sandbox.sandbox.create_process.return_value = _FakeProcess(finishes_after=2)
+def test_start_in_sandbox_starts_the_task_and_leaves_it_running(fake_sandbox):
+    fake_sandbox.sandbox.create_process.return_value = SimpleNamespace(id="cmd_1")
 
-    assert vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"]) == 0
+    assert vercel_sandbox.start_in_sandbox("process_asset", ["a", "v"]) == ("sbx_1", "cmd_1")
 
     kwargs = fake_sandbox.client.create_sandbox.call_args.kwargs
     assert kwargs["image"] == "freeframe-worker:latest"
@@ -449,52 +435,16 @@ def test_run_in_sandbox_runs_the_task_and_stops_the_sandbox(fake_sandbox, monkey
     cmd, args = fake_sandbox.sandbox.create_process.call_args.args
     assert cmd == "python" and args[:2] == ["-m", "apps.api.tasks.sandbox_runner"]
     assert json.loads(args[2]) == {"task": "process_asset", "args": ["a", "v"], "kwargs": {}}
-    fake_sandbox.sandbox.stop.assert_called_once()
-    fake_sandbox.client.close.assert_called_once()
-
-
-def test_run_in_sandbox_leaves_a_long_task_running(fake_sandbox, monkeypatch):
-    monkeypatch.setattr(vercel_sandbox, "_seconds_left_to_wait", lambda: 0)
-    fake_sandbox.sandbox.create_process.return_value = _FakeProcess(finishes_after=10**6)
-
-    assert vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"]) is None
     fake_sandbox.sandbox.stop.assert_not_called()
     fake_sandbox.client.close.assert_called_once()
 
 
-def test_run_in_sandbox_stops_the_sandbox_when_the_task_cannot_start(fake_sandbox):
+def test_start_in_sandbox_stops_the_sandbox_when_the_task_cannot_start(fake_sandbox):
     """Raising means "safe to retry", so nothing may be left running."""
     fake_sandbox.sandbox.create_process.side_effect = RuntimeError("timeout")
     with pytest.raises(RuntimeError):
-        vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"])
+        vercel_sandbox.start_in_sandbox("process_asset", ["a", "v"])
     fake_sandbox.sandbox.stop.assert_called_once()
-
-
-def test_run_in_sandbox_survives_failed_status_checks(fake_sandbox, monkeypatch):
-    """Raising here would have the caller start a second transcode beside this one."""
-    monkeypatch.setattr(vercel_sandbox, "_seconds_left_to_wait", lambda: 60)
-    process = MagicMock(returncode=None)
-    fake_sandbox.sandbox.create_process.return_value = process
-
-    def finishes():
-        process.returncode = 0
-
-    outcomes = iter([ConnectionError("blip"), None])
-
-    def refresh():
-        outcome = next(outcomes)
-        if outcome:
-            raise outcome
-        finishes()
-
-    process.refresh.side_effect = refresh
-    assert vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"]) == 0
-
-    process.returncode = None
-    process.refresh.side_effect = ConnectionError("gone")
-    fake_sandbox.sandbox.stop.reset_mock()
-    assert vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"]) is None
-    fake_sandbox.sandbox.stop.assert_not_called()
 
 
 def test_ffprobe_in_sandbox_keeps_config_and_url_out(fake_sandbox):
@@ -527,10 +477,10 @@ def test_the_edl_timecode_probe_runs_in_a_sandbox_on_vercel(monkeypatch):
     local.assert_not_called()
 
 
-def test_run_in_sandbox_needs_an_image(monkeypatch):
+def test_start_in_sandbox_needs_an_image(monkeypatch):
     monkeypatch.setattr(settings, "vercel_sandbox_image", None)
     with pytest.raises(vercel_sandbox.SandboxUnavailable):
-        vercel_sandbox.run_in_sandbox("process_asset", ["a", "v"])
+        vercel_sandbox.start_in_sandbox("process_asset", ["a", "v"])
 
 
 def test_process_asset_offloads_without_touching_the_database(monkeypatch):
@@ -539,13 +489,11 @@ def test_process_asset_offloads_without_touching_the_database(monkeypatch):
     monkeypatch.setattr(transcode_tasks, "should_offload", lambda: True)
     session = MagicMock()
     monkeypatch.setattr(transcode_tasks, "SessionLocal", session)
-    # 0: it finished. None: still running when the worker had to return.
-    for code in (0, None):
-        with patch.object(transcode_tasks, "run_in_sandbox", return_value=code) as run:
-            aid, vid = str(uuid.uuid4()), str(uuid.uuid4())
-            transcode_tasks.process_asset.run(aid, vid)
-        run.assert_called_once_with("process_asset", [aid, vid])
-        session.assert_not_called()
+    with patch.object(transcode_tasks, "offload") as run:
+        aid, vid = str(uuid.uuid4()), str(uuid.uuid4())
+        transcode_tasks.process_asset.run(aid, vid)
+    run.assert_called_once_with("process_asset", [aid, vid], attempt=0)
+    session.assert_not_called()
 
 
 @pytest.fixture
@@ -561,7 +509,7 @@ def offloaded(monkeypatch):
         fail=MagicMock(return_value=True), event=MagicMock(), webhook=MagicMock(),
         retry=MagicMock(side_effect=Retry()),
     )
-    monkeypatch.setattr(tt, "run_in_sandbox", stubs.run)
+    monkeypatch.setattr(tt, "offload", stubs.run)
     monkeypatch.setattr(tt, "_is_processing", stubs.processing)
     monkeypatch.setattr(tt, "_publish_event", stubs.event)
     monkeypatch.setattr(tt, "_notify_webhook", stubs.webhook)
@@ -580,17 +528,29 @@ def test_a_sandbox_that_does_not_start_is_retried(offloaded):
     offloaded.fail.assert_not_called()
 
 
+def _ended_early(offloaded, **kwargs):
+    from apps.api.tasks import transcode_tasks as tt
+    with patch.object(tt.process_asset, "apply_async") as again:
+        tt.sandbox_ended_early(*offloaded.ids, **{"attempt": 0, "timed_out": False, **kwargs})
+    return again
+
+
 def test_a_sandbox_that_died_before_recording_anything_is_retried(offloaded):
-    offloaded.run.return_value = 137
-    with pytest.raises(Retry):
-        offloaded.task.run(*offloaded.ids)
+    again = _ended_early(offloaded, attempt=1)
+    again.assert_called_once_with(args=offloaded.ids, retries=2, ignore_result=True)
+    offloaded.fail.assert_not_called()
 
 
 def test_a_failure_the_sandbox_recorded_is_not_retried(offloaded):
-    offloaded.run.return_value = 1
     offloaded.processing.return_value = False
-    offloaded.task.run(*offloaded.ids)
-    offloaded.retry.assert_not_called()
+    _ended_early(offloaded).assert_not_called()
+    offloaded.fail.assert_not_called()
+
+
+@pytest.mark.parametrize("how", [{"attempt": 3}, {"timed_out": True}])
+def test_a_dead_sandbox_ends_as_failed_when_another_try_cannot_help(offloaded, how):
+    _ended_early(offloaded, **how).assert_not_called()
+    _assert_announced_as_failed(offloaded)
 
 
 def _assert_announced_as_failed(offloaded):
@@ -630,10 +590,11 @@ def test_a_missing_sandbox_image_fails_at_once(offloaded):
 
 
 def test_a_watermark_sandbox_that_does_not_start_is_retried(monkeypatch):
+    from apps.api.services import sandbox_watch
     from apps.api.tasks import watermark_tasks
 
     monkeypatch.setattr(vercel_sandbox, "should_offload", lambda: True)
-    with patch.object(vercel_sandbox, "run_in_sandbox", side_effect=RuntimeError("down")), \
+    with patch.object(sandbox_watch, "offload", side_effect=RuntimeError("down")), \
          patch.object(watermark_tasks.apply_watermark, "retry", side_effect=Retry()) as retry:
         with pytest.raises(Retry):
             watermark_tasks.apply_watermark.run("a", "txt", "center", 0.5, None)
@@ -641,13 +602,14 @@ def test_a_watermark_sandbox_that_does_not_start_is_retried(monkeypatch):
 
 
 def test_apply_watermark_offloads(monkeypatch):
+    from apps.api.services import sandbox_watch
     from apps.api.tasks import watermark_tasks
 
     monkeypatch.setattr(vercel_sandbox, "should_offload", lambda: True)
-    with patch.object(vercel_sandbox, "run_in_sandbox") as run, \
+    with patch.object(sandbox_watch, "offload") as run, \
          patch.object(watermark_tasks, "SessionLocal") as session:
         watermark_tasks.apply_watermark.run("a", "txt", "center", 0.5, None)
-    run.assert_called_once_with("apply_watermark", ["a", "txt", "center", 0.5, None])
+    run.assert_called_once_with("apply_watermark", ["a", "txt", "center", 0.5, None], attempt=0)
     session.assert_not_called()
 
 

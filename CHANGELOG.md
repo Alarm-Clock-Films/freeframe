@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **On Vercel, an upload is no longer stuck on "processing" when its transcode could not start.** A Vercel Sandbox that failed to start, or died before the transcode could record anything, left the upload waiting about six hours for the hourly recovery job. It is now tried again up to three times, then marked failed.
+- **On Vercel, several uploads are transcoded at the same time.** They ran one after another, and from the fifth on they could sit at 0% for minutes: the busy worker refused them, and Vercel Queues offered them again only after five minutes. Each now gets its own sandbox straight away, up to the new `VERCEL_SANDBOX_MAX_CONCURRENT` (8 by default).
 - **On Vercel, sign-in codes and other emails no longer wait behind a transcode.** Every queue shared one function that runs one task at a time, and a transcode holds it for minutes. Email now has a function of its own.
 - **On Vercel, an EDL export starts at the camera's timecode.** Reading it runs `ffprobe`, which a Vercel Function does not have, so every export quietly started at 01:00:00:00. It now runs in a Vercel Sandbox.
 - **On Vercel, a project cover or thumbnail image over 4.5 MB can be used.** Vercel refused the upload. The browser now scales the picture down first; a GIF cover has to be under 4 MB.

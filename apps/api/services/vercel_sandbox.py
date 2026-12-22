@@ -7,10 +7,9 @@ a sandbox from the image built from apps/api/Dockerfile.prod (which carries
 FFmpeg and this code) and runs the same task there with
 `python -m apps.api.tasks.sandbox_runner`.
 
-The worker waits for the sandbox for as long as its own invocation allows and
-stops it if the task has finished. A longer transcode keeps running after the
-worker returns and is ended by the sandbox's own time limit. Its result reaches
-the app the usual way: the task writes the database and publishes SSE events.
+The worker does not wait for the sandbox: services/sandbox_watch.py keeps track
+of the running ones and stops each when its task ends. The result reaches the
+app the usual way: the task writes the database and publishes SSE events.
 
 Nothing here runs unless TRANSCODE_RUNNER=vercel_sandbox, and the `vercel`
 SDK is imported only then, so Docker deployments do not need it installed.
@@ -32,13 +31,10 @@ log = logging.getLogger(__name__)
 # Set inside the sandbox, so the task runs there instead of offloading again.
 IN_SANDBOX_ENV = "FREEFRAME_IN_SANDBOX"
 
-# Leave the worker this long to stop the sandbox and return before its own
-# deadline, and use it when the runtime gives no deadline at all.
+# Leave the watcher this long to finish before its own deadline, and let it
+# watch for this long when the runtime gives no deadline at all.
 _DEADLINE_MARGIN_SECONDS = 20.0
 _FALLBACK_WAIT_SECONDS = 240.0
-_POLL_SECONDS = 5.0
-# Status checks that may fail in a row before the worker stops watching.
-_MAX_POLL_FAILURES = 5
 
 # Not forwarded into the sandbox. VERCEL=1 would make the task think it runs in
 # a Vercel Function (Vercel Queues broker, short SSE streams) and the OIDC token
@@ -102,7 +98,7 @@ def sandbox_env(environ: Optional[dict[str, str]] = None) -> dict[str, str]:
 
 
 def _seconds_left_to_wait() -> float:
-    """How long this invocation may wait for the sandbox before returning."""
+    """How long this invocation may watch sandboxes before returning."""
     deadline: Optional[datetime] = None
     try:
         from vercel.functions import get_deadline
@@ -138,18 +134,14 @@ def _stop_quietly(sandbox) -> None:
         log.warning("Could not stop sandbox %s; its time limit will", sandbox.name, exc_info=True)
 
 
-def run_in_sandbox(task_name: str, args: list[Any], kwargs: Optional[dict[str, Any]] = None) -> Optional[int]:
-    """Run task `task_name` with these arguments in a new sandbox.
-
-    Returns the task process's exit code if it finished while this invocation
-    could still wait, or None if it is still running (it then ends on its own
-    or at the sandbox's time limit).
+def start_in_sandbox(task_name: str, args: list[Any]) -> tuple[str, str]:
+    """Start task `task_name` with these arguments in a new sandbox, without
+    waiting for it. Returns the sandbox's name and the task's process id.
 
     Raises only while the task cannot have started, so a caller may retry on an
     exception without ever running the task twice at once. It has to retry
     itself: Celery acknowledges a message before running it, so the queue does
-    not deliver a failed task again. Once the process exists, a failed status
-    check is logged and the sandbox is left to finish.
+    not deliver a failed task again.
     """
     if not settings.vercel_sandbox_image:
         raise SandboxUnavailable(
@@ -158,7 +150,7 @@ def run_in_sandbox(task_name: str, args: list[Any], kwargs: Optional[dict[str, A
             "Registry. See docs/deployment-vercel.md."
         )
 
-    payload = json.dumps({"task": task_name, "args": list(args), "kwargs": dict(kwargs or {})})
+    payload = json.dumps({"task": task_name, "args": list(args), "kwargs": {}})
     limit = timedelta(minutes=settings.vercel_sandbox_timeout_minutes)
     client = _client()
     try:
@@ -168,8 +160,7 @@ def run_in_sandbox(task_name: str, args: list[Any], kwargs: Optional[dict[str, A
             execution_time_limit=limit,
             resources=_resources(),
             tags={"app": "freeframe", "task": task_name},
-            # Outlive this invocation: a long transcode keeps going after the
-            # worker returns, and the time limit above is what ends it.
+            # Outlive this invocation: services/sandbox_watch.py stops it.
             destroy=False,
         )
         log.info("Started sandbox %s for %s%s", sandbox.name, task_name, list(args))
@@ -187,27 +178,7 @@ def run_in_sandbox(task_name: str, args: list[Any], kwargs: Optional[dict[str, A
             # makes a retry safe, and does not leave it billed until its limit.
             _stop_quietly(sandbox)
             raise
-
-        wait_until = time.monotonic() + _seconds_left_to_wait()
-        failures = 0
-        while True:
-            try:
-                process.refresh()
-                failures = 0
-            except Exception:
-                failures += 1
-                log.warning("Could not check sandbox %s (%d in a row)", sandbox.name, failures, exc_info=True)
-                if failures >= _MAX_POLL_FAILURES:
-                    return None
-            if process.returncode is not None:
-                code = process.returncode
-                log.info("Sandbox %s finished %s with exit code %s", sandbox.name, task_name, code)
-                _stop_quietly(sandbox)
-                return code
-            if time.monotonic() >= wait_until:
-                log.info("Sandbox %s still running %s; leaving it to finish", sandbox.name, task_name)
-                return None
-            time.sleep(_POLL_SECONDS)
+        return sandbox.name, process.id
     finally:
         try:
             client.close()

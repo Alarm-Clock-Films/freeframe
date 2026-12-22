@@ -665,6 +665,12 @@ def requeue_stuck_processing():
     nothing is still writing it, and leaving it at `processing` would keep Delete
     permanently and Empty trash refusing it.
     """
+    from ..services.vercel_sandbox import should_offload
+    if should_offload():
+        # In case a sandbox watcher was lost without a successor.
+        from ..services.sandbox_watch import ensure_watching
+        ensure_watching()
+
     hours = settings.stuck_processing_timeout_hours
     if hours <= 0:
         log.warning("requeue: disabled (stuck_processing_timeout_hours=%s)", hours)

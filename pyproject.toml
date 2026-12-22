@@ -45,10 +45,9 @@ dependencies = [
 entrypoint = "apps.api.main:app"
 
 # Celery workers: queue-triggered functions with Vercel Queues as the broker.
-# Each runs one task at a time and holds its whole instance while it does, and a
-# transcode waits for its sandbox for minutes. So email has a function of its
-# own (as it has its own container in Docker), or a sign-in code would wait
-# behind an upload. A topic is `celery-freeframe-<queue>` with each "_" doubled;
+# Each runs one task at a time and holds its whole instance while it does. So
+# email has a function of its own (as it has its own container in Docker), or a
+# sign-in code would wait behind an upload or a housekeeping job. A topic is `celery-freeframe-<queue>` with each "_" doubled;
 # every queue in celery_app.py must be listed exactly once, or nothing reads it
 # (test_vercel_deploy.py checks).
 [[tool.vercel.subscribers]]
@@ -63,6 +62,11 @@ topics = [
 [[tool.vercel.subscribers]]
 entrypoint = "apps.api.tasks.worker_email:app"
 topics = ["celery-freeframe-email__high", "celery-freeframe-email__low"]
+
+# Watches the running sandboxes, for minutes at a time.
+[[tool.vercel.subscribers]]
+entrypoint = "apps.api.tasks.worker_sandbox:app"
+topics = ["celery-freeframe-sandboxes"]
 
 [tool.vercel.scripts]
 # Runs after dependencies are installed: applies database migrations on

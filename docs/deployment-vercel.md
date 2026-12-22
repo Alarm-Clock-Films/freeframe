@@ -129,6 +129,7 @@ which `.gitignore` already excludes.
 | `FRONTEND_URL` | optional | Defaults to the project's production domain. Set it when you use a custom domain. |
 | `VERCEL_SANDBOX_VCPUS` | optional | vCPUs per sandbox (default 4). |
 | `VERCEL_SANDBOX_TIMEOUT_MINUTES` | optional | Hard stop per sandbox (default 45; up to 300 on Pro). Raise it for long masters. |
+| `VERCEL_SANDBOX_MAX_CONCURRENT` | optional | Transcodes running at once (default 8). Hobby allows 10 sandboxes at a time, and thumbnails and EDL exports use one each. Pro allows far more. |
 | `SSE_MAX_STREAM_SECONDS` | optional | Length of one live-update connection (default 250 on Vercel). |
 | `FREEFRAME_MIGRATE_ON_BUILD` | optional | `1` to migrate on preview builds too, `0` to never migrate on build. |
 | `CELERY_BROKER_URL` | optional | Override the broker (default `vercel://` on Vercel). |
@@ -221,12 +222,16 @@ privacy details and plan limits.
   default). A task cut off there is not delivered again, because Celery
   acknowledges a message before running it. The housekeeping jobs pick up where
   they left off at their next scheduled run.
+- **Uploads are transcoded side by side,** each in its own sandbox, up to
+  `VERCEL_SANDBOX_MAX_CONCURRENT` at once; the rest show 0% until one finishes.
+  One watcher (`services/sandbox_watch.py`) follows all of them, stops each
+  sandbox when its transcode ends, and hands over to a new watcher when its
+  function's time is up. A sandbox that cannot be started, or that dies before
+  its transcode finished, is tried again up to three times and then marked
+  failed. One that hit its time limit is marked failed at once.
 - **A transcode that outlives the queue worker keeps going** in its sandbox
   and is stopped by `VERCEL_SANDBOX_TIMEOUT_MINUTES`. Its result reaches the
-  app the usual way (database plus a live event). A sandbox that dies is
-  picked up by the hourly `requeue-stuck-processing` job, as on Docker. One
-  that cannot be started, or that dies while the worker is still watching, is
-  tried again up to three times and then marked failed.
+  app the usual way (database plus a live event).
 - **A chosen thumbnail is made in a sandbox.** The API function has no
   FFmpeg, so **Set as thumbnail** (a frame or an uploaded image) starts a
   sandbox from the same image, renders the JPEG there and stores it. Allow a
@@ -276,7 +281,7 @@ reach the same broker as the Vercel functions: either point
 maintenance queues also need a Docker worker, as in `docker-compose.prod.yml`),
 or consume Vercel Queues from outside Vercel with the `vercel-poll://` broker
 from the `vercel-celery` package and a Vercel token. With a Redis broker,
-also remove both `[[tool.vercel.subscribers]]` blocks from `pyproject.toml`:
+also remove all the `[[tool.vercel.subscribers]]` blocks from `pyproject.toml`:
 there is no Vercel queue for them to consume.
 
 ---
@@ -287,8 +292,9 @@ there is no Vercel queue for them to consume.
 |------|---------|
 | `vercel.json` | Services, routing, cron schedules |
 | `pyproject.toml` | API dependencies for Vercel (kept in step with `apps/api/requirements.txt`), the FastAPI entrypoint, the queue subscribers and the build hook |
-| `apps/api/tasks/worker.py`, `apps/api/tasks/worker_email.py` | Queue subscriber entrypoints |
+| `apps/api/tasks/worker.py`, `worker_email.py`, `worker_sandbox.py` | Queue subscriber entrypoints |
 | `apps/api/routers/cron.py` | Cron endpoints that enqueue the beat tasks |
 | `apps/api/services/vercel_sandbox.py`, `apps/api/tasks/sandbox_runner.py` | Transcoding in a sandbox |
+| `apps/api/services/sandbox_watch.py`, `apps/api/tasks/sandbox_tasks.py` | Following the running sandboxes |
 | `apps/api/services/thumbnail_render.py`, `apps/api/tasks/sandbox_thumbnail.py` | Chosen thumbnails in a sandbox |
 | `apps/api/scripts/vercel_build.py` | Migrations at build time |

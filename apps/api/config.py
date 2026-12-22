@@ -201,6 +201,9 @@ class Settings(BaseSettings):
     vercel_sandbox_vcpus: int = Field(4, ge=1)
     # Hard stop for one sandbox. Hobby allows 45 minutes, Pro up to 5 hours.
     vercel_sandbox_timeout_minutes: int = Field(45, ge=1)
+    # Transcodes running at once; more wait their turn. Hobby allows 10
+    # sandboxes at a time, and thumbnails and EDL exports need one too.
+    vercel_sandbox_max_concurrent: int = Field(8, ge=1)
 
     # Shared secret Vercel Cron sends as `Authorization: Bearer <CRON_SECRET>`
     # to /internal/cron/*. Unset disables those endpoints.
