@@ -31,8 +31,9 @@ Switched to following `stable` only: 2026-11-28. At that point the fork's `main`
 was upstream v1.22.2 (= `upstream/stable`) plus the fork's own commits, with none of
 upstream main's unreleased commits.
 
-Last done: 2026-12-21, v1.24.1 (branch `claude/nice-babbage-v5nday`).
-Before that: 2026-12-05, v1.23.1 (branch `claude/nice-ride-xkdok0`);
+Last done: 2026-12-28, v1.24.2 (branch `claude/modest-hypatia-vvzmdd`).
+Before that: 2026-12-21, v1.24.1 (branch `claude/nice-babbage-v5nday`);
+2026-12-05, v1.23.1 (branch `claude/nice-ride-xkdok0`);
 2026-11-27, only the v1.22.2 release tag (the v1.22.1 and v1.22.2
 security fixes), not upstream main (branch `claude/pensive-meitner-9gbole`);
 2026-10-31, v1.22.0 (branch `claude/nice-tesla-vebkla`);
@@ -96,6 +97,7 @@ Known hotspots and how they were settled:
 | `apps/api/routers/share.py` | The fork's bulk listing helpers (`_latest_ready_versions`, `_share_asset_items`, `_share_subfolder_items`) carry upstream's per-asset changes: a version set as current (v1.24.0) wins, thumbnails come from `MediaFile.thumbnail_key`, cards carry `file_extension`. Signed through `display_url(s)`. |
 | `apps/api/database.py` | Keep the fork's `_engine_options()`. `DB_POOL_PRE_PING` defaults to `true` since upstream pre-pings every connection (v1.24.0). |
 | `apps/api/routers/comments.py` | Upstream imports `settings` inside functions; the fork uses it at module level, so keep `from ..config import settings` at the top. |
+| `apps/api/schemas/comment.py` | Keep upstream's `Timecode` and drawing-depth checks (v1.24.2) with the fork's size limits (`CommentBody`, drawing bytes, mention count), which cover what upstream doesn't. The depth check comes before the size check, whose `json.dumps` recurses. |
 | `apps/api/routers/thumbnails.py` | Its two renders import `ThumbnailError`, `render_frame`, `render_image` and `image_format` from `..services.thumbnail_render`, not `packages.transcoder.thumbnail`: on Vercel that module renders in a sandbox. Keep upstream's endpoints otherwise. |
 | A file upstream deleted that the fork edited | Accept the delete and carry the fork's edit to wherever upstream moved that code. |
 
