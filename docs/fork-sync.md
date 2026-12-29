@@ -99,6 +99,7 @@ Known hotspots and how they were settled:
 | `apps/api/routers/comments.py` | Upstream imports `settings` inside functions; the fork uses it at module level, so keep `from ..config import settings` at the top. |
 | `apps/api/schemas/comment.py` | Keep upstream's `Timecode` and drawing-depth checks (v1.24.2) with the fork's size limits (`CommentBody`, drawing bytes, mention count), which cover what upstream doesn't. The depth check comes before the size check, whose `json.dumps` recurses. |
 | `apps/api/routers/thumbnails.py` | Its two renders import `ThumbnailError`, `render_frame`, `render_image` and `image_format` from `..services.thumbnail_render`, not `packages.transcoder.thumbnail`: on Vercel that module renders in a sandbox. Keep upstream's endpoints otherwise. |
+| `.github/workflows/*` (`runs-on`) | Every job runs on Blacksmith. Take upstream's changes to a job, but keep the fork's `runs-on` (and `matrix.arch.runner` in `publish-images.yml`). |
 | A file upstream deleted that the fork edited | Accept the delete and carry the fork's edit to wherever upstream moved that code. |
 
 For a file the fork changed only in small ways (colour classes, say), the
@@ -160,6 +161,12 @@ stay until upstream ships one.
   (#669 brought v1.22.2 into main), and the fork already has them from the tag. Git
   can merge both copies cleanly into a duplicate block; `tsc` caught one in
   `share-link-detail.tsx`. Check Python files for duplicate definitions too.
+- **New CI jobs on GitHub's runners.** A job or workflow upstream adds merges
+  cleanly with `ubuntu-latest` or similar, and runs without complaint. This
+  should print nothing: `grep -rnE '(runs-on|runner): *ubuntu-' .github/workflows`.
+  Use `blacksmith-4vcpu-ubuntu-2404` in `ci.yml`, `blacksmith-2vcpu-ubuntu-2404`
+  in other workflows, and the `-arm` variant for arm64. A label not used before
+  also goes in `.github/actionlint.yaml`, or the `Lint` job fails.
 - **Migrations:** there must be exactly one Alembic head. If both sides added
   a revision off the same parent, add a merge migration.
 - **Vercel Sandbox:** `services/vercel_sandbox.py` forwards every Settings
