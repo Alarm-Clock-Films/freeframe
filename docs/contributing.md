@@ -112,7 +112,7 @@ Or inside the container: `docker compose -f docker-compose.dev.yml exec web pnpm
 
 - **API tests use a mock DB, not a real database.** The models use PostgreSQL-specific types, so `apps/api/tests/conftest.py` provides a `mock_db` MagicMock fixture and a `client` fixture with dependency overrides — script sequential lookups with `mock_db.first.side_effect = [asset, version, ...]`. Look at `apps/api/tests/test_assets_stream_url.py` as a template. Conventional "insert a row and query it" tests won't work; for code that genuinely needs Postgres, use the `real_db` fixture (transaction always rolled back).
 - **CI has floor guards** — it fails if the suite collects too few test files or passing tests, so never delete or skip tests to get green.
-- **CI skips entirely for docs-only changes** (`*.md`, `docs/**` are path-ignored) — that's expected, not broken.
+- **CI runs on every PR, docs-only ones included**, because the branch rules on `main` require its jobs. Only a docs-only push to `main` skips it.
 - **Every user-facing change needs a `CHANGELOG.md` entry under `## [Unreleased]`** in the matching section (`### Added` / `### Changed` / `### Fixed`). Never create a new version heading — releases are cut by maintainers (see `docs/RELEASING.md`).
 
 ---

@@ -134,8 +134,9 @@ After #585 merges, CI also lints the workflows: run `actionlint` from the repo r
 > A different system Node can fail tests that pass in CI. CI also checks that npm, which
 > `docker-compose.dev.yml` installs `apps/web` with, can still resolve `apps/web/package.json`.
 
-> CI ignores changes limited to `*.md`, `docs/**`, `LICENSE`, and the issue/PR templates,
-> so a docs-only PR (like editing this file) will not trigger the test/build jobs.
+> CI runs on every pull request, docs-only ones included, because the branch rules on `main`
+> require its jobs. A push to `main` limited to `*.md`, `docs/**`, `LICENSE`, and the issue/PR
+> templates does not trigger it.
 
 ---
 
