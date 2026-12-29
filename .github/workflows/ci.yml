@@ -32,7 +32,7 @@ jobs:
   # ─── Backend ──────────────────────────────────────────────────────────────────
   backend-test:
     name: Backend Tests
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: .
@@ -138,7 +138,7 @@ jobs:
   # ─── Frontend ─────────────────────────────────────────────────────────────────
   frontend-build:
     name: Frontend Build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: apps/web
@@ -223,7 +223,7 @@ jobs:
   # ─── Lint ─────────────────────────────────────────────────────────────────────
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
 
     steps:
       - uses: actions/checkout@v7
@@ -269,7 +269,7 @@ jobs:
   # nothing here installs a browser.
   e2e-typecheck:
     name: E2E Type Check
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     defaults:
       run:
         working-directory: e2e
@@ -296,7 +296,7 @@ jobs:
   # ─── Docker Build ─────────────────────────────────────────────────────────────
   docker-build:
     name: Docker Build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
 
     steps:
       - uses: actions/checkout@v7
@@ -391,7 +391,7 @@ jobs:
   # Alpine image lacks and skips.
   installer:
     name: Installer Lint and Unit Tests
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 25
     permissions:
       contents: read
@@ -450,7 +450,7 @@ jobs:
   # runs. Skipped, installer-e2e shows as skipped, not failed.
   installer-changes:
     name: Installer E2E Gate
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -503,7 +503,7 @@ jobs:
     name: Installer End to End
     needs: installer-changes
     if: needs.installer-changes.outputs.e2e == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     permissions:
       contents: read
