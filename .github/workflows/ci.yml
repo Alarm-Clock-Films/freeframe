@@ -64,7 +64,7 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -144,7 +144,7 @@ jobs:
         working-directory: apps/web
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -226,7 +226,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
 
       # Every workflow, with shellcheck on their run: blocks (the image bundles
       # it). The release workflows only run on a release or by hand, so this is
@@ -275,7 +275,7 @@ jobs:
         working-directory: e2e
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -299,7 +299,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
 
       - name: Build API image (dev)
         run: docker build -t freeframe-api:test -f apps/api/Dockerfile .
@@ -402,7 +402,7 @@ jobs:
       BATS_COMMIT: eb7f42f8d608ac693d7a4b67474f6714ea68cfc5
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
 
@@ -458,7 +458,7 @@ jobs:
       e2e: ${{ steps.gate.outputs.e2e }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           # The whole history, so the PR base commit is there to diff against.
           fetch-depth: 0
@@ -511,7 +511,7 @@ jobs:
       E2E_ADMIN_EMAIL: ci@example.com
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
 
