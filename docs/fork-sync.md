@@ -99,7 +99,7 @@ Known hotspots and how they were settled:
 | `apps/api/routers/comments.py` | Upstream imports `settings` inside functions; the fork uses it at module level, so keep `from ..config import settings` at the top. |
 | `apps/api/schemas/comment.py` | Keep upstream's `Timecode` and drawing-depth checks (v1.24.2) with the fork's size limits (`CommentBody`, drawing bytes, mention count), which cover what upstream doesn't. The depth check comes before the size check, whose `json.dumps` recurses. |
 | `apps/api/routers/thumbnails.py` | Its two renders import `ThumbnailError`, `render_frame`, `render_image` and `image_format` from `..services.thumbnail_render`, not `packages.transcoder.thumbnail`: on Vercel that module renders in a sandbox. Keep upstream's endpoints otherwise. |
-| `.github/workflows/*` (`runs-on`) | Every job runs on Blacksmith. Take upstream's changes to a job, but keep the fork's `runs-on` (and `matrix.arch.runner` in `publish-images.yml`). |
+| `.github/workflows/*` (`runs-on`) | Every job runs on Blacksmith. Take upstream's changes to a job, but keep the fork's `runs-on` (and `matrix.arch.runner` in `publish-images.yml`). In `ci.yml`, leave upstream's `paths-ignore` off `pull_request`: `main` requires these jobs, so a docs-only PR that skips them can't be merged. |
 | A file upstream deleted that the fork edited | Accept the delete and carry the fork's edit to wherever upstream moved that code. |
 
 For a file the fork changed only in small ways (colour classes, say), the
